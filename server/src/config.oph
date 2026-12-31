@@ -1,0 +1,12 @@
+// Settings from the environment.
+const env = process.env
+
+export const config = {
+  database: env.DATABASE_URL ?? "mariadb://arcane:arcane@127.0.0.1:3306/arcane",
+  port: Number.parse(env.PORT ?? "3000"),
+  host: env.HOST ?? "127.0.0.1",
+  uploads: env.UPLOAD_DIR ?? "data/uploads",
+  secureCookie: (env.SECURE_COOKIE ?? "false") == "true",
+  staticDir: env.STATIC_DIR,
+  sessionHours: Number.parse(env.SESSION_HOURS ?? "10"),
+}

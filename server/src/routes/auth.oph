@@ -1,0 +1,98 @@
+// Sign in, sign out, password and one-time codes.
+import { Router } from "../../lib/phoenix/phoenix"
+import { one, run, update } from "../db"
+import {
+  checkPassword, hashPassword, strongEnough, createSession, endSession, dropSessions, newSecret,
+  matchTotp, audit, settings, confirmPassword, countFailure,
+} from "../auth"
+import { fail, exclusively } from "../util"
+import { menuFor } from "../menu"
+
+const decoy = hashPassword("a password nobody has")
+
+// one attempt at a time per address, so parallel guesses cannot outrun the lockout
+export function login(req, res) {
+  const email = req.body?.email
+  const password = req.body?.password
+  if (typeof email != "string" || email.length > 190 || typeof password != "string" || password.length > 200) {
+    fail(400, "email and password are required")
+  }
+  return exclusively(`login:${email.trim().toLowerCase()}`, () => signIn(req, res, email, password))
+}
+
+async function signIn(req, res, email, password) {
+  const user = await one("SELECT * FROM users WHERE email = ?", [email.trim().toLowerCase()])
+  // hash even for unknown emails, so timing does not reveal which exist
+  const good = checkPassword(password, user?.password_hash ?? decoy)
+  const locked = user != null && user.locked_until > Date.now()
+  let step = null
+  const code = req.body?.code
+  if (user != null && good && !locked && user.totp_enabled == 1) {
+    if (code == null || code == "") { return res.status(401).json({ error: "enter your one-time code", mfa: true }) }
+    step = matchTotp(user.totp_secret, code, user.totp_last)
+  }
+  if (user == null || !good || locked || user.active != 1 || (user.totp_enabled == 1 && step == null)) {
+    if (user != null && !locked) { await countFailure(user.id) }
+    await audit(req, "login_failed")
+    fail(401, "sign in failed (after 5 wrong attempts an account locks for 15 minutes)")
+  }
+  await update("users", user.id, { failed: 0, totp_last: step ?? user.totp_last })
+  await createSession(res, user.id)
+  req.user = user
+  await audit(req, "login")
+  res.json({ ok: true })
+}
+
+export const account = Router()
+
+account.get("/me", async (req, res) => {
+  const unread = await one("SELECT COUNT(*) AS n FROM notifications WHERE employee_id = ? AND seen = 0",
+    [req.user.employee_id])
+  res.json({
+    user: {
+      name: req.user.name, email: req.user.email, role: req.user.role, employee_id: req.user.employee_id,
+      must_change: req.user.must_change == 1, mfa: req.user.totp_enabled == 1,
+    },
+    company: req.settings.company, currency: req.settings.currency,
+    menu: menuFor(req.user.role), unread: unread.n,
+  })
+})
+
+account.post("/logout", async (req, res) => {
+  await endSession(req, res)
+  res.json({ ok: true })
+})
+
+account.post("/password", async (req, res) => {
+  await confirmPassword(req, req.body?.password)
+  const next = strongEnough(req.body?.new_password)
+  if (next == req.body.password) { fail(400, "choose a different password") }
+  await update("users", req.user.id, { password_hash: hashPassword(next), must_change: 0 })
+  await dropSessions(req.user.id, req.cookies.arcane)
+  await audit(req, "password_changed")
+  res.json({ ok: true })
+})
+
+account.post("/mfa/setup", async (req, res) => {
+  if (req.user.totp_enabled == 1) { fail(409, "already enabled") }
+  await confirmPassword(req, req.body?.password)
+  const secret = newSecret()
+  await update("users", req.user.id, { totp_secret: secret })
+  res.json({ secret, uri: `otpauth://totp/Arcane:${req.user.email}?secret=${secret}&issuer=Arcane` })
+})
+
+account.post("/mfa/enable", async (req, res) => {
+  const user = await one("SELECT totp_secret FROM users WHERE id = ?", [req.user.id])
+  const step = user.totp_secret == null ? null : matchTotp(user.totp_secret, req.body?.code, 0)
+  if (step == null) { fail(400, "that code is not right") }
+  await update("users", req.user.id, { totp_enabled: 1, totp_last: step })
+  await audit(req, "mfa_enabled")
+  res.json({ ok: true })
+})
+
+account.post("/mfa/disable", async (req, res) => {
+  await confirmPassword(req, req.body?.password)
+  await update("users", req.user.id, { totp_enabled: 0, totp_secret: null })
+  await audit(req, "mfa_disabled")
+  res.json({ ok: true })
+})

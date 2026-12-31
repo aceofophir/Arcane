@@ -1,0 +1,179 @@
+// Passwords, one-time codes, sessions and the checks every request goes through.
+import crypto from "crypto"
+import bytes from "bytes"
+import { one, run, insert, rows, pool } from "./db"
+import { config } from "./config"
+import { fail, stamp, exclusively } from "./util"
+
+const ROUNDS = 120_000
+
+export function hashPassword(password) {
+  const salt = crypto.randomHex(16)
+  const key = bytes.toHex(crypto.pbkdf2(password, bytes.fromHex(salt), ROUNDS, 32, "sha256"))
+  return `pbkdf2$${ROUNDS}$${salt}$${key}`
+}
+
+export function checkPassword(password, stored) {
+  const parts = stored.split("$")
+  const key = bytes.toHex(crypto.pbkdf2(password, bytes.fromHex(parts[2]), Number.parse(parts[1]), 32, "sha256"))
+  return crypto.timingSafeEqual(key, parts[3])
+}
+
+export function strongEnough(password) {
+  if (typeof password != "string" || password.length < 10 || password.length > 200) {
+    fail(400, "the password must be 10 to 200 characters")
+  }
+  return password
+}
+
+// ---- TOTP (RFC 6238, SHA-1, 6 digits, 30 seconds) ------------------------------
+const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+export function newSecret() {
+  let out = ""
+  for (const b of Array.range(32)) {
+    out += ALPHABET.slice(0, 32).charAt(Number.parseRadix(crypto.randomHex(1), 16) % 32)
+  }
+  return out
+}
+
+function fromBase32(secret) {
+  const out = []
+  let buffer = 0
+  let bits = 0
+  for (const c of secret) {
+    buffer = ((buffer << 5) | ALPHABET.indexOf(c)) & 0xffffff
+    bits += 5
+    if (bits >= 8) {
+      bits -= 8
+      out.push((buffer >> bits) & 0xff)
+    }
+  }
+  return bytes.fromArray(out)
+}
+
+export function totp(secret, counter) {
+  const mac = bytes.fromHex(crypto.hmac("sha1", fromBase32(secret), bytes.packInt(counter, 8, false)))
+  const at = bytes.at(mac, 19) & 0x0f
+  const value = bytes.readInt(mac, at, 4, false, false) & 0x7fffffff
+  return `${value % 1_000_000}`.padStart(6, "0")
+}
+
+// Returns the time step that matched, or null. A step can be used only once.
+export function matchTotp(secret, code, last) {
+  const now = Math.floor(Date.now() / 30_000)
+  for (const step of [now - 1, now, now + 1]) {
+    if (step > last && crypto.timingSafeEqual(totp(secret, step), `${code}`)) { return step }
+  }
+  return null
+}
+
+// ---- sessions ------------------------------------------------------------------
+const tokenHash = (token) => crypto.hash("sha256", token)
+
+export async function createSession(res, userId) {
+  const token = crypto.randomHex(32)
+  const expires = Date.now() + config.sessionHours * 3_600_000
+  await run("DELETE FROM sessions WHERE expires < ?", [Date.now()])
+  await insert("sessions", { token: tokenHash(token), user_id: userId, expires })
+  res.cookie("arcane", token, {
+    httpOnly: true, sameSite: "Strict", secure: config.secureCookie, maxAge: config.sessionHours * 3_600_000,
+  })
+}
+
+export async function endSession(req, res) {
+  await run("DELETE FROM sessions WHERE token = ?", [tokenHash(req.cookies.arcane ?? "")])
+  res.clearCookie("arcane", { httpOnly: true, sameSite: "Strict", secure: config.secureCookie })
+}
+
+export async function dropSessions(userId, keep = null) {
+  await run("DELETE FROM sessions WHERE user_id = ? AND token <> ?", [userId, keep == null ? "" : tokenHash(keep)])
+}
+
+export async function settings() {
+  const out = { company: "Arcane", currency: "PHP", tz_offset: "480", work_start: "09:00" }
+  for (const row of await rows("SELECT k, v FROM settings")) { out[row.k] = row.v }
+  out.offset = Number.parse(out.tz_offset) ?? 0
+  return out
+}
+
+// Loads req.user; every route after this is for signed-in people.
+export async function requireUser(req, res, next) {
+  const token = req.cookies.arcane
+  if (token == null) { fail(401, "please sign in") }
+  const user = await one(`SELECT u.id, u.email, u.role, u.must_change, u.totp_enabled, u.employee_id,
+      e.first_name, e.last_name
+    FROM sessions s JOIN users u ON u.id = s.user_id JOIN employees e ON e.id = u.employee_id
+    WHERE s.token = ? AND s.expires > ? AND u.active = 1`, [tokenHash(token), Date.now()])
+  if (user == null) { fail(401, "please sign in") }
+  user.name = `${user.first_name} ${user.last_name}`
+  req.user = user
+  req.settings = await settings()
+  if (user.must_change == 1 && !["/me", "/password", "/logout"].includes(req.path)) {
+    fail(403, "change your temporary password first")
+  }
+  return await next()
+}
+
+export function roles(...allowed) {
+  return (req, res, next) => {
+    if (!allowed.includes(req.user.role)) { fail(403, "you do not have access to this") }
+    return next()
+  }
+}
+
+// A custom header cannot be sent cross-site without a CORS preflight, which we never grant.
+export function csrf(req, res, next) {
+  if (!["GET", "HEAD"].includes(req.method) && req.get("x-arcane") != "1") {
+    fail(403, "missing request header")
+  }
+  return next()
+}
+
+// ---- who reports to whom --------------------------------------------------------
+export async function reportIds(employeeId) {
+  const all = await rows("SELECT id, manager_id FROM employees")
+  const seen = new Set([employeeId])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const e of all) {
+      if (e.manager_id != null && seen.has(e.manager_id) && !seen.has(e.id)) {
+        seen.add(e.id)
+        grew = true
+      }
+    }
+  }
+  return seen.values()
+}
+
+export async function audit(req, action, entity = null, id = null, detail = null) {
+  await insert("audit_log", {
+    at: stamp(0), user_email: String(req.user?.email ?? req.body?.email ?? "").slice(0, 190), action, entity, entity_id: id,
+    detail: detail == null ? null : JSON.stringify(detail).slice(0, 2000),
+  })
+}
+
+export async function notify(employeeId, message, link, offset, q = pool) {
+  if (employeeId == null) { return }
+  await insert("notifications", { employee_id: employeeId, message: message.slice(0, 250), link, at: stamp(offset) }, q)
+}
+
+// Counts a wrong password; the fifth locks the account for 15 minutes.
+export async function countFailure(userId) {
+  await run(`UPDATE users SET locked_until = IF(failed >= 4, ?, locked_until), failed = IF(failed >= 4, 0, failed + 1)
+    WHERE id = ?`, [Date.now() + 15 * 60_000, userId])
+}
+
+// Asks a signed-in person for their password again, with the same attempt limit as sign in.
+export function confirmPassword(req, password) {
+  return exclusively(`user:${req.user.id}`, async () => {
+    const user = await one("SELECT password_hash, locked_until FROM users WHERE id = ?", [req.user.id])
+    if (user.locked_until > Date.now()) { fail(429, "too many wrong passwords; try again in 15 minutes") }
+    if (typeof password != "string" || password.length > 200 || !checkPassword(password, user.password_hash)) {
+      await countFailure(req.user.id)
+      fail(403, "your current password is wrong")
+    }
+    await run("UPDATE users SET failed = 0 WHERE id = ?", [req.user.id])
+  })
+}

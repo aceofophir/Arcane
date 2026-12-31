@@ -1,0 +1,90 @@
+// Dates, validation and small shared helpers.
+import { HttpError } from "../lib/phoenix/phoenix"
+
+export function fail(status, message) { throw new HttpError(status, message) }
+
+export const DAY = 86_400_000
+
+// The company clock: UTC shifted by the configured offset.
+export function stamp(offsetMinutes, at = Date.now()) {
+  return Date.iso(at + offsetMinutes * 60_000).slice(0, 19).replace("T", " ")
+}
+export function today(offsetMinutes) { return stamp(offsetMinutes).slice(0, 10) }
+
+export function dayNumber(text) {
+  const ms = Date.parse(`${text}T00:00:00Z`)
+  return ms == null ? null : Math.floor(ms / DAY)
+}
+export function dayText(n) { return Date.iso(n * DAY).slice(0, 10) }
+export function weekday(n) { return (n + 4) % 7 }          // 0 is Sunday
+
+export function isDate(text) {
+  if (typeof text != "string" || text.length != 10) { return false }
+  const n = dayNumber(text)
+  return n != null && dayText(n) == text
+}
+
+export function isTime(text) {
+  if (typeof text != "string" || text.length != 5 || text.slice(2, 3) != ":") { return false }
+  const h = Number.parse(text.slice(0, 2))
+  const m = Number.parse(text.slice(3))
+  return h != null && m != null && h >= 0 && h < 24 && m >= 0 && m < 60
+}
+
+// Monday to Friday, less holidays.
+export function workingDays(from, to, holidays) {
+  let count = 0
+  for (let n = dayNumber(from); n <= dayNumber(to); n++) {
+    const w = weekday(n)
+    if (w != 0 && w != 6 && !holidays.has(dayText(n))) { count++ }
+  }
+  return count
+}
+
+export function text(value, name, max = 255, required = true) {
+  if (value == null || value == "") {
+    if (required) { fail(400, `${name} is required`) }
+    return null
+  }
+  if (typeof value != "string") { fail(400, `${name} must be text`) }
+  const trimmed = value.trim()
+  if (trimmed == "" && required) { fail(400, `${name} is required`) }
+  if (trimmed.length > max) { fail(400, `${name} is too long`) }
+  return trimmed
+}
+
+export function intId(value) {
+  const n = typeof value == "string" ? Number.parse(value) : value
+  if (typeof n != "number" || !Number.isInteger(n) || n < 1) { fail(404, "Not Found") }
+  return n
+}
+
+// A cell starting with = + - @ is run as a formula by spreadsheets.
+export function csv(headers, records) {
+  const cell = (v) => {
+    let s = v == null ? "" : String(v)
+    if (typeof v == "string" && ["=", "+", "-", "@", "\t", "\r"].some((c) => s.startsWith(c))) { s = `'${s}` }
+    return `"${s.replaceAll('"', '""')}"`
+  }
+  return [headers.map(cell).join(","), ...records.map((r) => r.map(cell).join(","))].join("\r\n") + "\r\n"
+}
+
+export function money(cents) { return (cents / 100).toFixed(2) }
+
+// Runs the jobs that share a key one at a time, so "check, then write" cannot be raced.
+// This relies on there being a single API process.
+const queues = new Map()
+
+export async function exclusively(key, work) {
+  const before = queues.get(key)
+  let release = null
+  const mine = new Promise((resolve) => { release = resolve })
+  queues.set(key, mine)
+  if (before != null) { await before }
+  try {
+    return await work()
+  } finally {
+    release()
+    if (queues.get(key) == mine) { queues.remove(key) }
+  }
+}

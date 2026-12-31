@@ -1,0 +1,103 @@
+// Arcane's REST API.
+//   ophir server/src/app.oph
+import path from "path"
+import fs from "fs"
+import { phoenix, Router, json, serveStatic, logger } from "../lib/phoenix/phoenix"
+import {
+  ScepterError, UniqueViolationError, ForeignKeyViolationError, DeadlockError,
+} from "../lib/scepter/scepter"
+import { config } from "./config"
+import { rows } from "./db"
+import { requireUser, csrf } from "./auth"
+import { fail, csv } from "./util"
+import { resources } from "./resources"
+import * as engine from "./engine"
+import { login, account } from "./routes/auth"
+import { people } from "./routes/people"
+import { work } from "./routes/work"
+import { insight } from "./routes/insight"
+import { payroll } from "./payroll"
+
+export const app = phoenix()
+
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff")
+  res.set("X-Frame-Options", "DENY")
+  res.set("Referrer-Policy", "same-origin")
+  return next()
+})
+if ((process.env.LOG ?? "true") == "true") { app.use(logger()) }
+
+const api = Router()
+api.use((req, res, next) => {
+  res.set("Cache-Control", "no-store")
+  return next()
+})
+api.use(json({ limit: 500_000 }))
+api.use(csrf)
+api.use((req, res, next) => {
+  const body = req.body
+  if (body != null && (typeof body != "object" || Array.isArray(body))) { fail(400, "send a JSON object") }
+  return next()
+})
+api.post("/login", login)
+api.use(requireUser)
+api.use(account)
+api.use(people)
+api.use(work)
+api.use(insight)
+api.use("/payroll", payroll)
+
+// ---- the generic modules ------------------------------------------------------
+function definition(req) {
+  if (!Object.has(resources, req.params.module)) { fail(404, "Not Found") }
+  return resources[req.params.module]
+}
+
+api.get("/meta/:module", async (req, res) => res.json(await engine.meta(req, definition(req))))
+api.get("/lookup/:name", async (req, res) => {
+  if (!Object.has(engine.lookups, req.params.name)) { fail(404, "Not Found") }
+  // candidate names are not for everyone
+  if (req.params.name == "candidates" && !["hr", "executive"].includes(req.user.role)) { fail(403, "not for you") }
+  res.json(await rows(engine.lookups[req.params.name]))
+})
+api.get("/data/:module", async (req, res) => res.json(await engine.list(req, definition(req))))
+api.get("/data/:module/export.csv", async (req, res) => {
+  const def = definition(req)
+  const found = await engine.list(req, def)
+  const fields = (await engine.meta(req, def)).fields
+  const value = (row, f) => {
+    if (f.ref != null) { return row[`${f.name}_label`] }
+    if (f.type == "money" && row[f.name] != null) { return row[f.name] / 100 }
+    return row[f.name]
+  }
+  res.attachment(`${def.key}.csv`).type("csv").send(csv(["id", ...fields.map((f) => f.label)],
+    found.map((row) => [row.id, ...fields.map((f) => value(row, f))])))
+})
+api.post("/data/:module", async (req, res) => res.status(201).json(await engine.create(req, definition(req))))
+api.put("/data/:module/:id", async (req, res) => res.json(await engine.change(req, definition(req), req.params.id)))
+api.delete("/data/:module/:id", async (req, res) => res.json(await engine.remove(req, definition(req), req.params.id)))
+api.post("/data/:module/:id/:action", async (req, res) =>
+  res.json(await engine.act(req, definition(req), req.params.id, req.params.action)))
+
+app.use("/api", api)
+app.use("/api", (req, res) => res.status(404).json({ error: "Not Found" }))
+
+// In production the built frontend can be served from here too.
+if (config.staticDir != null) {
+  app.use(serveStatic(config.staticDir))
+  app.get("*", (req, res) => res.sendFile("index.html", { root: path.resolve(config.staticDir) }))
+}
+
+app.use((err, req, res, next) => {
+  let status = "status" in err ? err.status : 500
+  let message = status < 500 ? err.message : "something went wrong"
+  if (err instanceof UniqueViolationError) { [status, message] = [409, "that already exists"] }
+  else if (err instanceof ForeignKeyViolationError) { [status, message] = [409, "other records depend on this"] }
+  else if (err instanceof DeadlockError) { [status, message] = [409, "busy, please try again"] }
+  if (status >= 500) { console.error(`${req.method} ${req.originalUrl}: ${String(err)} ${err.stack ?? ""}`) }
+  res.status(status).json({ error: message })
+})
+
+fs.mkdir(config.uploads)
+app.listen(config.port, config.host, (port) => console.log(`Arcane API on http://${config.host}:${port}`))

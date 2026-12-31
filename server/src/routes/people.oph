@@ -1,0 +1,304 @@
+// Profiles, personnel records, the directory, onboarding and offboarding.
+import crypto from "crypto"
+import { Router } from "../../lib/phoenix/phoenix"
+import { pool, rows, one, run, insert, update } from "../db"
+import { roles, audit, notify, reportIds, hashPassword, confirmPassword, dropSessions } from "../auth"
+import { fail, text, intId, isDate, csv, today, dayNumber, dayText } from "../util"
+import { balances } from "../hr"
+
+const DIRECTORY = ["id", "emp_no", "first_name", "last_name", "email", "department", "position", "manager_id", "location", "status"]
+const JOB = ["hire_date", "end_date"]
+const CONTACT = ["phone", "emergency_name", "emergency_phone", "emergency_relation"]
+const PERSONAL = ["address", "birth_date", "gender"]
+const PAY = ["salary", "allowance", "bank_name", "bank_account", "tax_id", "social_id"]
+
+const SELECT = `SELECT e.*, d.name AS department, p.title AS position,
+    CONCAT(m.first_name, ' ', m.last_name) AS manager
+  FROM employees e LEFT JOIN departments d ON d.id = e.department_id
+  LEFT JOIN positions p ON p.id = e.position_id LEFT JOIN employees m ON m.id = e.manager_id`
+
+const pick = (row, keys) => Object.fromEntries(keys.map((k) => [k, row[k]]))
+
+// What one person may see of another's record.
+async function view(req, row) {
+  const me = req.user.employee_id
+  const role = req.user.role
+  let keys = [...DIRECTORY, "manager"]
+  if (row.id == me || role == "hr") {
+    keys = [...keys, ...JOB, ...CONTACT, ...PERSONAL, ...PAY, "department_id", "position_id"]
+  } else {
+    if (role == "finance") { keys = [...keys, ...JOB, ...PAY] }
+    if ((role == "manager" || role == "executive") && (await reportIds(me)).includes(row.id)) {
+      keys = [...keys, ...JOB, ...CONTACT]
+    }
+  }
+  return pick(row, keys)
+}
+
+async function find(id) {
+  const row = await one(`${SELECT} WHERE e.id = ?`, [intId(id)])
+  if (row == null) { fail(404, "Not Found") }
+  return row
+}
+
+export const people = Router()
+
+people.get("/directory", async (req, res) => {
+  const all = await rows(`${SELECT} WHERE e.status <> 'terminated' ORDER BY e.last_name, e.first_name`)
+  res.json(all.map((r) => pick(r, DIRECTORY)))
+})
+
+people.get("/profile", async (req, res) => {
+  const row = await find(req.user.employee_id)
+  res.json({
+    employee: await view(req, row),
+    balances: await balances(row.id, today(req.settings.offset).slice(0, 4)),
+  })
+})
+
+const LIMITS = {
+  phone: 40, address: 255, emergency_name: 120, emergency_phone: 40, emergency_relation: 40,
+  bank_name: 80, bank_account: 60, tax_id: 40, social_id: 40,
+}
+const SENSITIVE = ["bank_name", "bank_account", "tax_id", "social_id"]
+
+people.put("/profile", async (req, res) => {
+  const row = await find(req.user.employee_id)
+  const data = {}
+  for (const [key, max] of Object.entries(LIMITS)) {
+    if (req.body == null || !Object.has(req.body, key)) { continue }
+    const value = text(req.body[key], key.replaceAll("_", " "), max, false)
+    if (value != row[key]) { data[key] = value }
+  }
+  // a stolen session must not be enough to redirect someone's salary
+  if (Object.keys(data).some((k) => SENSITIVE.includes(k))) {
+    await confirmPassword(req, req.body.password)
+    await notify(row.id, "Your bank or tax details were changed", "/profile", req.settings.offset)
+  }
+  await update("employees", row.id, data)
+  await audit(req, "profile_update", "employees", row.id, Object.keys(data))
+  res.json({ ok: true })
+})
+
+people.get("/employees", roles("hr", "finance"), async (req, res) => {
+  const all = await rows(`${SELECT} ORDER BY e.emp_no`)
+  const out = []
+  for (const row of all) { out.push(await view(req, row)) }
+  res.json(out)
+})
+
+people.get("/employees/:id", async (req, res) => {
+  res.json(await view(req, await find(req.params.id)))
+})
+
+const GENDERS = ["female", "male", "non-binary", "undisclosed"]
+
+async function record(body, existing) {
+  const data = {}
+  const has = (k) => body != null && Object.has(body, k)
+  const need = (k) => existing == null || has(k)
+  for (const [key, max] of [["first_name", 80], ["last_name", 80]]) {
+    if (need(key)) { data[key] = text(body?.[key], key.replaceAll("_", " "), max) }
+  }
+  if (need("email")) {
+    const email = text(body?.email, "email", 190).toLowerCase()
+    if (email.split("@").length != 2 || email.includes(" ")) { fail(400, "that is not an email address") }
+    data.email = email
+  }
+  if (need("hire_date")) {
+    if (!isDate(body?.hire_date)) { fail(400, "hire date is required") }
+    data.hire_date = body.hire_date
+  }
+  for (const [key, max] of [...Object.entries(LIMITS), ["location", 80]]) {
+    if (has(key)) { data[key] = text(body[key], key.replaceAll("_", " "), max, false) }
+  }
+  if (has("birth_date")) {
+    if (body.birth_date != null && body.birth_date != "" && !isDate(body.birth_date)) { fail(400, "birth date must be a date") }
+    data.birth_date = body.birth_date == "" ? null : body.birth_date
+  }
+  if (has("gender")) {
+    if (body.gender != null && body.gender != "" && !GENDERS.includes(body.gender)) { fail(400, "unknown gender value") }
+    data.gender = body.gender == "" ? null : body.gender
+  }
+  for (const [key, table] of [["department_id", "departments"], ["position_id", "positions"], ["manager_id", "employees"]]) {
+    if (!has(key)) { continue }
+    if (body[key] == null || body[key] == "") {
+      data[key] = null
+      continue
+    }
+    const id = intId(body[key])
+    if (await one(`SELECT id FROM ${table} WHERE id = ?`, [id]) == null) { fail(400, `${key} does not exist`) }
+    data[key] = id
+  }
+  for (const key of ["salary", "allowance"]) {
+    if (!has(key)) { continue }
+    const n = typeof body[key] == "string" ? Number.parse(body[key]) : body[key]
+    if (typeof n != "number" || n < 0 || n > 1_000_000_000) { fail(400, `${key} must be a positive amount`) }
+    data[key] = Math.round(n * 100)
+  }
+  // nobody may end up reporting to themselves through a loop
+  if (existing != null && data.manager_id != null && (await reportIds(existing.id)).includes(data.manager_id)) {
+    fail(400, "that would make a reporting loop")
+  }
+  return data
+}
+
+const ONBOARDING = ["Sign the employment contract", "Upload a government ID", "Add bank and tax details",
+  "Add an emergency contact", "Read the employee handbook", "Complete security awareness training"]
+
+// Creates the record, the login and the onboarding checklist. Returns the temporary password.
+export async function hire(req, body) {
+  const data = await record(body, null)
+  const temporary = `Welcome-${crypto.randomHex(5)}`
+  const offset = req.settings.offset
+  const id = await pool.transaction(async (tx) => {
+    const next = await one("SELECT COALESCE(MAX(id), 0) + 1 AS n FROM employees FOR UPDATE", [], tx)
+    const employeeId = await insert("employees", { ...data, emp_no: `E${`${next.n}`.padStart(4, "0")}` }, tx)
+    await insert("users", {
+      employee_id: employeeId, email: data.email, password_hash: hashPassword(temporary), must_change: 1,
+    }, tx)
+    for (const title of ONBOARDING) {
+      await insert("tasks", {
+        employee_id: employeeId, title, kind: "onboarding", due_date: dayText(dayNumber(today(offset)) + 14),
+      }, tx)
+    }
+    await notify(employeeId, "Welcome! Start with your onboarding tasks", "/m/tasks", offset, tx)
+    await notify(data.manager_id, `${data.first_name} ${data.last_name} is joining your team`, "/directory", offset, tx)
+    return employeeId
+  })
+  await audit(req, "hire", "employees", id)
+  return { id, email: data.email, temporary_password: temporary }
+}
+
+people.post("/employees", roles("hr"), async (req, res) => {
+  res.status(201).json(await hire(req, req.body))
+})
+
+// HR must not be able to lock administrators out.
+async function notAnAdmin(req, employeeId) {
+  const user = await one("SELECT role FROM users WHERE employee_id = ?", [employeeId])
+  if (user?.role == "admin" && employeeId != req.user.employee_id) {
+    fail(403, "this is an administrator account; its role must be changed by an administrator first")
+  }
+}
+
+people.put("/employees/:id", roles("hr"), async (req, res) => {
+  const row = await find(req.params.id)
+  const data = await record(req.body, row)
+  const changesOwnPay = row.id == req.user.employee_id &&
+    ["salary", "allowance"].some((k) => Object.has(data, k) && data[k] != row[k])
+  if (changesOwnPay) { fail(403, "you cannot change your own pay") }
+  if (data.email != null && data.email != row.email) { await notAnAdmin(req, row.id) }
+  const changed = [...PAY, "email"].filter((k) => Object.has(data, k) && data[k] != row[k])
+  if (changed.length > 0) {
+    await notify(row.id, "HR changed your pay, bank or sign-in details. Check your profile.", "/profile", req.settings.offset)
+  }
+  await pool.transaction(async (tx) => {
+    await update("employees", row.id, data, tx)
+    if (data.email != null) { await run("UPDATE users SET email = ? WHERE employee_id = ?", [data.email, row.id], tx) }
+  })
+  await audit(req, "employee_update", "employees", row.id, Object.keys(data))
+  res.json({ ok: true })
+})
+
+// The end of probation: by the person's manager or HR.
+people.post("/employees/:id/confirm", async (req, res) => {
+  const row = await find(req.params.id)
+  const me = req.user.employee_id
+  const manages = ["manager", "executive"].includes(req.user.role) && (await reportIds(me)).includes(row.id)
+  if (row.id == me || !(manages || req.user.role == "hr")) { fail(403, "you cannot confirm this person") }
+  const next = row.status == "onboarding" ? "probation" : (row.status == "probation" ? "active" : null)
+  if (next == null) { fail(409, "there is nothing to confirm") }
+  await update("employees", row.id, { status: next })
+  await notify(row.id, `Your status is now: ${next}`, "/profile", req.settings.offset)
+  await audit(req, "status_change", "employees", row.id, { status: next })
+  res.json({ status: next })
+})
+
+people.post("/employees/:id/offboard", roles("hr"), async (req, res) => {
+  const row = await find(req.params.id)
+  if (row.id == req.user.employee_id) { fail(403, "ask a colleague to offboard you") }
+  await notAnAdmin(req, row.id)
+  if (!isDate(req.body?.end_date) || req.body.end_date < row.hire_date) { fail(400, "give a valid last working day") }
+  if (["offboarding", "terminated"].includes(row.status)) { fail(409, "already offboarding") }
+  await update("employees", row.id, { status: "offboarding", end_date: req.body.end_date })
+  for (const title of ["Hand over work", "Return company equipment", "Exit interview", "Final pay and clearance"]) {
+    await insert("tasks", { employee_id: row.id, title, kind: "offboarding", due_date: req.body.end_date })
+  }
+  await audit(req, "offboard", "employees", row.id, { end_date: req.body.end_date })
+  res.json({ ok: true })
+})
+
+people.post("/employees/:id/terminate", roles("hr"), async (req, res) => {
+  const row = await find(req.params.id)
+  if (row.status != "offboarding") { fail(409, "start offboarding first") }
+  await notAnAdmin(req, row.id)
+  const user = await one("SELECT id FROM users WHERE employee_id = ?", [row.id])
+  await update("employees", row.id, { status: "terminated" })
+  await run("UPDATE users SET active = 0 WHERE employee_id = ?", [row.id])
+  if (user != null) { await dropSessions(user.id) }
+  await audit(req, "terminate", "employees", row.id)
+  res.json({ ok: true })
+})
+
+const CSV_COLUMNS = ["first_name", "last_name", "email", "hire_date", "gender", "location", "salary", "allowance"]
+
+people.get("/export/employees.csv", roles("hr"), async (req, res) => {
+  const all = await rows(`${SELECT} ORDER BY e.emp_no`)
+  await audit(req, "export_employees")
+  res.attachment("employees.csv").type("csv").send(csv(
+    ["emp_no", ...CSV_COLUMNS, "department", "position", "status"],
+    all.map((e) => [e.emp_no, e.first_name, e.last_name, e.email, e.hire_date, e.gender, e.location,
+      e.salary / 100, e.allowance / 100, e.department, e.position, e.status])))
+})
+
+function parseCsv(source) {
+  const out = []
+  let row = []
+  let cell = []
+  let quoted = false
+  const chars = Array.from(source.replaceAll("\r\n", "\n"))
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i]
+    if (quoted) {
+      if (c != '"') { cell.push(c) }
+      else if (i + 1 < chars.length && chars[i + 1] == '"') {
+        cell.push('"')
+        i++
+      } else { quoted = false }
+    } else if (c == '"') { quoted = true }
+    else if (c == "," || c == "\n") {
+      row.push(cell.join(""))
+      cell = []
+      if (c == "\n") {
+        out.push(row)
+        row = []
+      }
+    } else { cell.push(c) }
+  }
+  if (cell.length > 0 || row.length > 0) { out.push([...row, cell.join("")]) }
+  return out
+}
+
+people.post("/import/employees", roles("hr"), async (req, res) => {
+  if (typeof req.body?.csv != "string") { fail(400, "send the CSV as text") }
+  const table = parseCsv(req.body.csv)
+  if (table.length < 2 || table.length > 101) { fail(400, "send a header row and 1 to 100 employees") }
+  const header = table[0].map((h) => h.trim())
+  const results = []
+  for (let index = 0; index + 1 < table.length; index++) {
+    const cells = table[index + 1]
+    const body = {}
+    for (let i = 0; i < header.length && i < cells.length; i++) {
+      if (CSV_COLUMNS.includes(header[i]) && cells[i] != "") { body[header[i]] = cells[i] }
+    }
+    try {
+      results.push({ line: index + 2, ...(await hire(req, body)) })
+    } catch (e) {
+      const known = "status" in e
+      if (!known) { console.error(String(e)) }
+      results.push({ line: index + 2, error: known ? e.message : "could not import (duplicate email?)" })
+    }
+  }
+  res.json(results)
+})

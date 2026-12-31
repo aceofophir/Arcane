@@ -1,0 +1,35 @@
+// The connection pool and a few query helpers.
+import { createPool } from "../lib/scepter/scepter"
+import { config } from "./config"
+
+export const pool = createPool(config.database, { max: 8, queryTimeout: 15_000 })
+
+export async function rows(sql, params = [], q = pool) {
+  return (await q.query(sql, params)).rows
+}
+
+export async function one(sql, params = [], q = pool) {
+  const found = await rows(sql, params, q)
+  return found.length > 0 ? found[0] : null
+}
+
+export async function run(sql, params = [], q = pool) {
+  return await q.query(sql, params)
+}
+
+// Table and column names come from our own definitions, never from a request.
+export async function insert(table, data, q = pool) {
+  const keys = Object.keys(data)
+  const marks = keys.map((k) => "?").join(", ")
+  const sql = `INSERT INTO ${table} (${keys.join(", ")}) VALUES (${marks})`
+  return (await q.query(sql, keys.map((k) => data[k]))).insertId
+}
+
+export async function update(table, id, data, q = pool) {
+  const keys = Object.keys(data)
+  if (keys.length == 0) { return 0 }
+  const sql = `UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`
+  return (await q.query(sql, [...keys.map((k) => data[k]), id])).rowCount
+}
+
+export function marks(list) { return list.map((x) => "?").join(", ") }

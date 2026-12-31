@@ -1,0 +1,186 @@
+// Dashboards, analytics, administration.
+import { Router } from "../../lib/phoenix/phoenix"
+import crypto from "crypto"
+import { rows, one, run, update } from "../db"
+import { roles, audit, reportIds, hashPassword, dropSessions, settings } from "../auth"
+import { fail, text, intId, isTime, today, dayNumber, dayText, workingDays } from "../util"
+import { balances } from "../hr"
+
+export const insight = Router()
+
+const count = async (sql, params = []) => Number.parse(`${(await one(sql, params)).n ?? 0}`)
+
+insight.get("/dashboard", async (req, res) => {
+  const me = req.user.employee_id
+  const role = req.user.role
+  const day = today(req.settings.offset)
+  const out = {
+    today: day,
+    balances: await balances(me, day.slice(0, 4)),
+    tasks: await rows("SELECT id, title, due_date FROM tasks WHERE employee_id = ? AND status = 'open' ORDER BY due_date LIMIT 8", [me]),
+    news: await rows("SELECT id, title, kind, published FROM posts ORDER BY published DESC, id DESC LIMIT 4"),
+    approvals: [],
+    team: null,
+  }
+
+  const team = ["manager", "executive"].includes(role) ? (await reportIds(me)).filter((id) => id != me) : []
+  const pending = async (label, table, link, where = "status = 'pending'") => {
+    let n = 0
+    if (role == "hr") {
+      n = await count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where} AND employee_id <> ?`, [me])
+    } else if (team.length > 0) {
+      const found = await rows(`SELECT employee_id FROM ${table} WHERE ${where}`)
+      n = found.filter((r) => team.includes(r.employee_id)).length
+    }
+    if (n > 0) { out.approvals.push({ label, count: n, link }) }
+  }
+  await pending("Leave requests", "leave_requests", "/m/leave")
+  await pending("Attendance", "attendance", "/m/attendance", "status = 'pending' AND clock_out IS NOT NULL")
+  await pending("Timesheets", "timesheets", "/m/timesheets")
+  if (role != "hr") { await pending("Expense claims", "expenses", "/m/expenses") }
+  if (role == "finance") {
+    const n = await count("SELECT COUNT(*) AS n FROM expenses WHERE status = 'pending' AND employee_id <> ?", [me])
+    if (n > 0) { out.approvals.push({ label: "Expense claims", count: n, link: "/m/expenses" }) }
+  }
+
+  if (team.length > 0) {
+    const away = await rows("SELECT employee_id FROM leave_requests WHERE status = 'approved' AND start_date <= ? AND end_date >= ?", [day, day])
+    const present = await rows("SELECT employee_id FROM attendance WHERE work_date = ?", [day])
+    out.team = {
+      size: team.length,
+      on_leave: away.filter((r) => team.includes(r.employee_id)).length,
+      clocked_in: present.filter((r) => team.includes(r.employee_id)).length,
+    }
+  }
+  res.json(out)
+})
+
+insight.get("/analytics", roles("hr", "executive", "finance"), async (req, res) => {
+  const day = today(req.settings.offset)
+  const yearAgo = dayText(dayNumber(day) - 365)
+  const active = "status <> 'terminated'"
+  const headcount = await count(`SELECT COUNT(*) AS n FROM employees WHERE ${active}`)
+  const leavers = await count("SELECT COUNT(*) AS n FROM employees WHERE status = 'terminated' AND end_date >= ?", [yearAgo])
+  const joiners = await count("SELECT COUNT(*) AS n FROM employees WHERE hire_date >= ?", [yearAgo])
+  const holidays = new Set((await rows("SELECT day FROM holidays")).map((h) => h.day))
+  const worked = workingDays(`${day.slice(0, 4)}-01-01`, day, holidays)
+  const sick = await count(`SELECT SUM(r.days) AS n FROM leave_requests r JOIN leave_types t ON t.id = r.leave_type_id
+    WHERE r.status = 'approved' AND t.name = 'Sick' AND r.start_date BETWEEN ? AND ?`, [`${day.slice(0, 4)}-01-01`, day])
+
+  const gender = await rows(`SELECT COALESCE(gender, 'undisclosed') AS label, COUNT(*) AS value
+    FROM employees WHERE ${active} GROUP BY label ORDER BY value DESC`)
+  // tiny groups would identify individuals
+  const shown = gender.filter((g) => g.value >= 3)
+  const hidden = gender.filter((g) => g.value < 3).reduce((s, g) => s + g.value, 0)
+  if (hidden > 0) { shown.push({ label: "groups under 3", value: hidden }) }
+
+  const departments = await rows(`SELECT d.name, d.headcount_plan AS planned, d.budget,
+      COUNT(e.id) AS actual, COALESCE(SUM((e.salary + e.allowance) * 12), 0) AS salary
+    FROM departments d LEFT JOIN employees e ON e.department_id = d.id AND e.status <> 'terminated'
+    GROUP BY d.id ORDER BY d.name`)
+  const costs = await rows(`SELECT r.period AS label, SUM(p.employer_cost) AS value FROM payroll_runs r
+    JOIN payslips p ON p.run_id = r.id WHERE r.status = 'paid' GROUP BY r.id ORDER BY r.period DESC LIMIT 12`)
+  const rating = await rows("SELECT rating AS label, COUNT(*) AS value FROM reviews WHERE status = 'completed' GROUP BY rating ORDER BY rating")
+
+  res.json({
+    headline: [
+      { label: "Headcount", value: headcount },
+      { label: "Joined (12 months)", value: joiners },
+      { label: "Left (12 months)", value: leavers },
+      { label: "Turnover", value: `${headcount + leavers > 0 ? (leavers * 100 / (headcount + leavers)).toFixed(1) : 0}%` },
+      { label: "Sick absence this year", value: `${headcount > 0 && worked > 0 ? (sick * 100 / (headcount * worked)).toFixed(1) : 0}%` },
+      { label: "Open goals", value: await count("SELECT COUNT(*) AS n FROM goals WHERE status = 'open'") },
+    ],
+    gender: shown,
+    departments: departments.map((d) => ({ ...d, salary: Number.parse(`${d.salary}`) })),
+    recruitment: await rows("SELECT stage AS label, COUNT(*) AS value FROM candidates GROUP BY stage ORDER BY value DESC"),
+    payroll_cost: costs.reverse().map((c) => ({ label: c.label, value: Number.parse(`${c.value}`) })),
+    ratings: rating,
+    compliance: [
+      { label: "Policy acknowledgements missing", value: await count(`SELECT COUNT(*) AS n FROM posts p
+        CROSS JOIN employees e LEFT JOIN acks a ON a.post_id = p.id AND a.employee_id = e.id
+        WHERE p.needs_ack = 1 AND e.status <> 'terminated' AND a.at IS NULL`) },
+      { label: "Documents awaiting signature", value: await count("SELECT COUNT(*) AS n FROM documents WHERE needs_signature = 1 AND signed_at IS NULL") },
+      { label: "Overdue training", value: await count("SELECT COUNT(*) AS n FROM assignments WHERE status = 'assigned' AND due_date < ?", [day]) },
+      { label: "Overdue tasks", value: await count("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open' AND due_date < ?", [day]) },
+      { label: "Open cases", value: await count("SELECT COUNT(*) AS n FROM cases WHERE status <> 'resolved'") },
+    ],
+  })
+})
+
+insight.get("/audit", roles("admin", "hr"), async (req, res) => {
+  res.json(await rows("SELECT * FROM audit_log ORDER BY id DESC LIMIT 500"))
+})
+
+const admins = roles("admin")
+const ROLES = ["employee", "manager", "hr", "finance", "executive", "admin"]
+
+insight.get("/admin/users", admins, async (req, res) => {
+  res.json(await rows(`SELECT u.id, u.email, u.role, u.active, u.totp_enabled, u.locked_until,
+      CONCAT(e.first_name, ' ', e.last_name) AS name FROM users u JOIN employees e ON e.id = u.employee_id ORDER BY u.id`))
+})
+
+insight.put("/admin/users/:id", admins, async (req, res) => {
+  const id = intId(req.params.id)
+  if (id == req.user.id) { fail(403, "you cannot change your own account here") }
+  const data = {}
+  if (req.body?.role != null) {
+    if (!ROLES.includes(req.body.role)) { fail(400, "unknown role") }
+    data.role = req.body.role
+  }
+  if (req.body?.active != null) { data.active = req.body.active == true || req.body.active == 1 ? 1 : 0 }
+  if (req.body?.unlock == true) {
+    data.failed = 0
+    data.locked_until = 0
+  }
+  if (req.body?.reset_mfa == true) {
+    data.totp_enabled = 0
+    data.totp_secret = null
+  }
+  let temporary = null
+  if (req.body?.reset_password == true) {
+    temporary = `Reset-${crypto.randomHex(5)}`
+    data.password_hash = hashPassword(temporary)
+    data.must_change = 1
+  }
+  await update("users", id, data)
+  await dropSessions(id)
+  await audit(req, "user_update", "users", id, Object.keys(data))
+  res.json({ ok: true, temporary_password: temporary })
+})
+
+insight.get("/admin/settings", admins, async (req, res) => {
+  const s = await settings()
+  res.json({ company: s.company, currency: s.currency, tz_offset: s.tz_offset, work_start: s.work_start })
+})
+
+insight.put("/admin/settings", admins, async (req, res) => {
+  const body = req.body ?? {}
+  const next = {
+    company: text(body.company, "company", 100), currency: text(body.currency, "currency", 3).toUpperCase(),
+    tz_offset: `${body.tz_offset}`, work_start: body.work_start,
+  }
+  const offset = Number.parse(next.tz_offset)
+  if (offset == null || !Number.isInteger(offset) || Math.abs(offset) > 840) { fail(400, "time zone offset is in minutes") }
+  if (!isTime(next.work_start)) { fail(400, "work start must be HH:MM") }
+  for (const [k, v] of Object.entries(next)) {
+    await run("INSERT INTO settings (k, v) VALUES (?, ?) ON DUPLICATE KEY UPDATE v = VALUES(v)", [k, v])
+  }
+  await audit(req, "settings_update")
+  res.json({ ok: true })
+})
+
+// A data export without credentials. Use mariadb-dump for real backups.
+insight.get("/admin/export.json", admins, async (req, res) => {
+  const out = {}
+  for (const table of ["settings", "departments", "positions", "employees", "leave_types", "leave_requests",
+      "attendance", "timesheets", "expenses", "payroll_runs", "pay_rules", "benefit_plans", "enrollments",
+      "courses", "assignments", "review_cycles", "reviews", "goals", "tasks", "requisitions", "candidates", "posts"]) {
+    out[table] = await rows(`SELECT * FROM ${table}`)
+  }
+  // an IT export has no need for anyone's pay, bank or identity numbers
+  out.employees = out.employees.map((e) => Object.without(e, "salary", "allowance", "bank_name", "bank_account",
+    "tax_id", "social_id"))
+  await audit(req, "export_all")
+  res.attachment("arcane-export.json").json(out)
+})

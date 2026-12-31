@@ -1,0 +1,311 @@
+// A permission-checked REST layer over the definitions in resources.oph.
+//
+// A definition says who may read, create, change and delete (by role and scope), which
+// fields each may see or write, and which workflow actions move a row between states.
+// Scopes: "own" (my rows), "team" (mine and my reports'), "all".
+import crypto from "crypto"
+import { rows, one, run, insert, update, marks } from "./db"
+import { reportIds, audit, notify } from "./auth"
+import { fail, text, intId, isDate, isTime, stamp, exclusively } from "./util"
+
+export const lookups = {
+  employees: "SELECT id, CONCAT(first_name, ' ', last_name) AS label FROM employees WHERE status <> 'terminated' ORDER BY label",
+  departments: "SELECT id, name AS label FROM departments ORDER BY label",
+  positions: "SELECT id, title AS label FROM positions ORDER BY label",
+  leave_types: "SELECT id, name AS label FROM leave_types ORDER BY label",
+  benefit_plans: "SELECT id, name AS label FROM benefit_plans WHERE active = 1 ORDER BY label",
+  courses: "SELECT id, title AS label FROM courses ORDER BY label",
+  review_cycles: "SELECT id, name AS label FROM review_cycles ORDER BY label",
+  requisitions: "SELECT id, title AS label FROM requisitions WHERE status = 'approved' ORDER BY label",
+  candidates: "SELECT id, name AS label FROM candidates ORDER BY label",
+}
+
+const labelJoins = {
+  employees: ["employees", "CONCAT(j.first_name, ' ', j.last_name)"],
+  departments: ["departments", "j.name"], positions: ["positions", "j.title"],
+  leave_types: ["leave_types", "j.name"], benefit_plans: ["benefit_plans", "j.name"],
+  courses: ["courses", "j.title"], review_cycles: ["review_cycles", "j.name"],
+  requisitions: ["requisitions", "j.title"], candidates: ["candidates", "j.name"],
+}
+
+function scopeOf(table, role) {
+  if (table == null) { return null }
+  return table[role] ?? table["*"]
+}
+
+// One request's view of who is who.
+async function context(req) {
+  const user = req.user
+  const team = user.role == "manager" || user.role == "executive"
+    ? new Set(await reportIds(user.employee_id)) : new Set([user.employee_id])
+  return { user, team, me: user.employee_id, offset: req.settings.offset }
+}
+
+function covers(scope, def, row, ctx) {
+  if (scope == null) { return false }
+  if (scope == "all") { return true }
+  const owner = row[def.owner]
+  if (scope == "own") { return owner == ctx.me }
+  return ctx.team.has(owner)
+}
+
+function canRead(def, row, ctx) {
+  if (def.visible != null && def.visible(row, ctx)) { return true }
+  return covers(scopeOf(def.read, ctx.user.role), def, row, ctx)
+}
+
+function writable(def, field, row, ctx) {
+  if (field.write == null) { return true }
+  return field.write(ctx, row)
+}
+
+function shown(field, row, ctx) {
+  return field.show == null || field.show(ctx, row)
+}
+
+function actionsFor(def, row, ctx) {
+  const out = []
+  for (const action of def.actions ?? []) {
+    const column = action.column ?? "status"
+    if (!action.from.includes(row[column])) { continue }
+    if (!covers(scopeOf(action.who, ctx.user.role), def, row, ctx)) { continue }
+    if ((action.notSelf ?? false) && row[def.owner] == ctx.me) { continue }
+    if (action.check != null && !action.check(ctx, row)) { continue }
+    out.push(action)
+  }
+  return out
+}
+
+function canChange(def, row, ctx, table) {
+  if (!covers(scopeOf(table, ctx.user.role), def, row, ctx)) { return false }
+  return def.editable == null || def.editable(ctx, row)
+}
+
+// Changes whenever the record does, so nobody approves something they have not seen.
+function versionOf(def, row) {
+  const values = def.fields.map((f) => row[f.name])
+  return crypto.hash("sha256", JSON.stringify([values, row[def.status ?? "id"]])).slice(0, 20)
+}
+
+function present(def, row, ctx) {
+  const out = { id: row.id, _version: versionOf(def, row) }
+  for (const field of def.fields) {
+    if (!shown(field, row, ctx)) { continue }
+    out[field.name] = row[field.name]
+    if (field.ref != null) { out[`${field.name}_label`] = row[`${field.name}_label`] }
+  }
+  if (def.status != null) { out[def.status] = row[def.status] }
+  out._actions = actionsFor(def, row, ctx).map((a) => ({ name: a.name, label: a.label, ask: a.ask }))
+  out._edit = canChange(def, row, ctx, def.update)
+    ? def.fields.filter((f) => !(f.readonly ?? false) && f.name != def.owner && writable(def, f, row, ctx))
+      .map((f) => f.name) : []
+  out._delete = canChange(def, row, ctx, def.remove)
+  return out
+}
+
+function selectSql(def) {
+  const columns = ["t.*"]
+  const joins = []
+  let n = 0
+  for (const field of def.fields) {
+    if (field.ref == null) { continue }
+    n++
+    const [table, label] = labelJoins[field.ref]
+    columns.push(`${label.replaceAll("j.", `j${n}.`)} AS ${field.name}_label`)
+    joins.push(`LEFT JOIN ${table} j${n} ON j${n}.id = t.${field.name}`)
+  }
+  return `SELECT ${columns.join(", ")} FROM ${def.table} t ${joins.join(" ")}`
+}
+
+export async function meta(req, def) {
+  const ctx = await context(req)
+  const scope = scopeOf(def.create, req.user.role)
+  return {
+    title: def.title,
+    status: def.status,
+    canCreate: scope != null,
+    fields: def.fields.filter((f) => shown(f, null, ctx)).map((f) => ({
+      name: f.name, label: f.label, type: f.type, options: f.options, ref: f.ref,
+      required: f.required ?? false, column: f.column ?? (f.type != "long"),
+      create: scope != null && !(f.readonly ?? false) && writable(def, f, null, ctx) &&
+        !(f.name == def.owner && scope == "own"),
+    })),
+  }
+}
+
+export async function list(req, def) {
+  const ctx = await context(req)
+  const scope = scopeOf(def.read, ctx.user.role)
+  if (scope == null) { return [] }
+  let where = ""
+  let params = []
+  if (scope != "all") {
+    params = scope == "own" ? [ctx.me] : ctx.team.values()
+    where = `WHERE t.${def.owner} IN (${marks(params)})`
+  }
+  const all = await rows(`${selectSql(def)} ${where} ORDER BY ${def.order ?? "t.id DESC"} LIMIT 2000`, params)
+  return all.filter((row) => canRead(def, row, ctx)).map((row) => present(def, row, ctx))
+}
+
+async function load(def, id) {
+  const row = await one(`SELECT * FROM ${def.table} WHERE id = ?`, [intId(id)])
+  if (row == null) { fail(404, "Not Found") }
+  return row
+}
+
+async function parse(field, value) {
+  const label = field.label
+  if (value == null || value == "") {
+    if (field.required ?? false) { fail(400, `${label} is required`) }
+    return field.type == "bool" ? 0 : null
+  }
+  switch (field.type) {
+    case "text": return text(value, label, field.max ?? 160, field.required ?? false)
+    case "long": return text(value, label, 5000, field.required ?? false)
+    case "int", "ref": {
+      const n = typeof value == "string" ? Number.parse(value) : value
+      if (typeof n != "number" || !Number.isInteger(n)) { fail(400, `${label} must be a whole number`) }
+      if (n < (field.min ?? 0) || n > (field.upto ?? 1_000_000)) { fail(400, `${label} is out of range`) }
+      if (field.ref != null) {
+        const found = await one(`SELECT id FROM ${labelJoins[field.ref][0]} WHERE id = ?`, [n])
+        if (found == null) { fail(400, `${label} does not exist`) }
+      }
+      return n
+    }
+    case "money": {
+      const n = typeof value == "string" ? Number.parse(value) : value
+      if (typeof n != "number" || n < 0 || n > 1_000_000_000) { fail(400, `${label} must be a positive amount`) }
+      return Math.round(n * 100)
+    }
+    case "number": {
+      const n = typeof value == "string" ? Number.parse(value) : value
+      if (typeof n != "number" || n < 0 || n > 1_000_000) { fail(400, `${label} must be a positive number`) }
+      return n
+    }
+    case "date": {
+      if (!isDate(value)) { fail(400, `${label} must be a date`) }
+      return value
+    }
+    case "time": {
+      if (!isTime(value)) { fail(400, `${label} must be HH:MM`) }
+      return value
+    }
+    case "select": {
+      if (!field.options.includes(value)) { fail(400, `${label} is not a valid choice`) }
+      return value
+    }
+    case "bool": return value == true || value == 1 || value == "1" ? 1 : 0
+  }
+  fail(500, "unknown field type")
+}
+
+// Only fields the caller may write are copied from the request.
+async function collect(def, body, row, ctx) {
+  const data = {}
+  for (const field of def.fields) {
+    if ((field.readonly ?? false) || !writable(def, field, row, ctx)) { continue }
+    const given = body != null && Object.has(body, field.name)
+    if (row != null && !given) { continue }
+    // the owner is set once, by create(); it can never be reassigned
+    if (field.name == def.owner) { continue }
+    let value = await parse(field, given ? body[field.name] : field.initial)
+    if (value == null && field.initial != null) { value = field.initial }
+    // on create, leave empty columns to their database defaults
+    if (value != null || row != null) { data[field.name] = value }
+  }
+  return data
+}
+
+export function create(req, def) {
+  return exclusively("records", () => createNow(req, def))
+}
+
+async function createNow(req, def) {
+  const ctx = await context(req)
+  const scope = scopeOf(def.create, req.user.role)
+  if (scope == null) { fail(403, "you cannot create this") }
+  const data = await collect(def, req.body, null, ctx)
+  if (def.owner != null) {
+    const asked = req.body?.[def.owner]
+    const owner = asked == null || asked == "" ? ctx.me : intId(asked)
+    if (!covers(scope, def, Object.fromEntries([[def.owner, owner]]), ctx)) {
+      fail(403, "you cannot create this for that person")
+    }
+    if (await one("SELECT id FROM employees WHERE id = ?", [owner]) == null) { fail(400, "no such employee") }
+    data[def.owner] = owner
+  }
+  if (def.prepare != null) { await def.prepare(req, data, null) }
+  const id = await insert(def.table, data)
+  const row = await load(def, id)
+  await audit(req, "create", def.table, id)
+  if (def.after != null) { await def.after(req, row, "create") }
+  return { id }
+}
+
+export function change(req, def, id) {
+  return exclusively("records", () => changeNow(req, def, id))
+}
+
+async function changeNow(req, def, id) {
+  const ctx = await context(req)
+  const row = await load(def, id)
+  if (!canRead(def, row, ctx)) { fail(404, "Not Found") }
+  if (!canChange(def, row, ctx, def.update)) { fail(403, "you cannot change this") }
+  const data = await collect(def, req.body, row, ctx)
+  if (def.prepare != null) { await def.prepare(req, data, row) }
+  await update(def.table, row.id, data)
+  await audit(req, "update", def.table, row.id, Object.keys(data))
+  return { id: row.id }
+}
+
+export function remove(req, def, id) {
+  return exclusively("records", () => removeNow(req, def, id))
+}
+
+async function removeNow(req, def, id) {
+  const ctx = await context(req)
+  const row = await load(def, id)
+  if (!canRead(def, row, ctx)) { fail(404, "Not Found") }
+  if (!canChange(def, row, ctx, def.remove)) { fail(403, "you cannot delete this") }
+  await run(`DELETE FROM ${def.table} WHERE id = ?`, [row.id])
+  await audit(req, "delete", def.table, row.id)
+  return { ok: true }
+}
+
+export function act(req, def, id, name) {
+  return exclusively("records", () => actNow(req, def, id, name))
+}
+
+async function actNow(req, def, id, name) {
+  const ctx = await context(req)
+  const row = await load(def, id)
+  if (!canRead(def, row, ctx)) { fail(404, "Not Found") }
+  const action = actionsFor(def, row, ctx).find((a) => a.name == name)
+  if (action == null) { fail(403, "that action is not available") }
+  if ((action.decides ?? false) && req.body?.version != versionOf(def, row)) {
+    fail(409, "this record changed since you looked at it; reload and check it again")
+  }
+  const column = action.column ?? "status"
+  const values = [action.to]
+  const sets = [`${column} = ?`]
+  if (action.ask != null) {
+    const note = text(req.body?.note, action.askLabel ?? "Note", 2000, action.required ?? false)
+    sets.push(`${action.ask} = ?`)
+    values.push(note)
+  }
+  if (action.decides ?? false) {
+    sets.push("decided_by = ?")
+    values.push(ctx.me)
+  }
+  if (action.guard != null) { await action.guard(req, row) }
+  // the WHERE clause makes two people clicking at once safe: only one wins
+  const result = await run(`UPDATE ${def.table} SET ${sets.join(", ")}
+    WHERE id = ? AND ${column} IN (${marks(action.from)})`, [...values, row.id, ...action.from])
+  if (result.rowCount != 1) { fail(409, "someone else changed this first; reload") }
+  await audit(req, name, def.table, row.id)
+  if (action.after != null) { await action.after(req, row) }
+  if ((action.decides ?? false) && def.owner != null) {
+    await notify(row[def.owner], `Your ${def.one} #${row.id} was ${action.to}`, `/m/${def.key}`, req.settings.offset)
+  }
+  return { ok: true }
+}

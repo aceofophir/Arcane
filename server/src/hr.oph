@@ -1,0 +1,46 @@
+// Rules used by more than one module.
+import { one, rows } from "./db"
+import { today, money } from "./util"
+
+export async function leaveBalance(employeeId, typeId, year, ignore = 0) {
+  const type = await one("SELECT name, days_per_year, paid FROM leave_types WHERE id = ?", [typeId])
+  const used = await one(`SELECT
+      COALESCE(SUM(CASE WHEN status = 'approved' THEN days ELSE 0 END), 0) AS taken,
+      COALESCE(SUM(CASE WHEN status = 'pending' THEN days ELSE 0 END), 0) AS pending
+    FROM leave_requests WHERE employee_id = ? AND leave_type_id = ? AND id <> ?
+      AND start_date BETWEEN ? AND ?`, [employeeId, typeId, ignore, `${year}-01-01`, `${year}-12-31`])
+  const taken = Number.parse(`${used.taken}`)
+  const pending = Number.parse(`${used.pending}`)
+  return {
+    type_id: typeId, name: type.name, paid: type.paid == 1, allowance: type.days_per_year,
+    taken, pending, available: type.days_per_year - taken - pending,
+  }
+}
+
+export async function balances(employeeId, year) {
+  const out = []
+  for (const t of await rows("SELECT id FROM leave_types ORDER BY id")) {
+    out.push(await leaveBalance(employeeId, t.id, year))
+  }
+  return out
+}
+
+export async function letterText(req, request) {
+  const e = await one(`SELECT e.*, p.title AS position, d.name AS department FROM employees e
+    LEFT JOIN positions p ON p.id = e.position_id LEFT JOIN departments d ON d.id = e.department_id
+    WHERE e.id = ?`, [request.employee_id])
+  const s = req.settings
+  const lines = [
+    `${s.company}`, `Date: ${today(s.offset)}`, "", "CERTIFICATE OF EMPLOYMENT", "",
+    `This certifies that ${e.first_name} ${e.last_name} (employee ${e.emp_no}) has been employed by ${s.company} ` +
+      `since ${e.hire_date} as ${e.position ?? "a member of staff"}` +
+      `${e.department == null ? "" : ` in the ${e.department} department`}` +
+      `${e.end_date == null ? "." : ` until ${e.end_date}.`}`,
+  ]
+  if (request.kind == "Certificate of employment with compensation") {
+    lines.push("", `Current monthly basic salary: ${s.currency} ${money(e.salary)}; monthly allowance: ${s.currency} ${money(e.allowance)}.`)
+  }
+  lines.push("", `Issued on request${request.purpose == null ? "" : ` for: ${request.purpose}`}.`, "",
+    `Approved by: ${req.user.name}, Human Resources`)
+  return lines.join("\n")
+}

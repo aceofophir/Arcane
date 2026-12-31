@@ -1,0 +1,431 @@
+// Every list-and-form module of Arcane.
+import { rows, one, run, insert } from "./db"
+import { notify } from "./auth"
+import { fail, today, workingDays, dayNumber, weekday, isDate } from "./util"
+import { leaveBalance, letterText } from "./hr"
+
+const staff = (ctx) => ctx.user.role == "hr"
+const everyone = { "*": "all" }
+const hrAll = { hr: "all" }
+
+const f = (name, label, type = "text", extra = {}) => ({ name, label, type, ...extra })
+const need = { required: true }
+const ro = { readonly: true }
+const who = (label = "Employee") => f("employee_id", label, "ref", { ref: "employees" })
+const statusField = (name = "status", label = "Status") => f(name, label, "text", ro)
+const noteField = f("decision_note", "Decision note", "text", ro)
+
+// Approve or reject by the manager of the person, or by HR. Never by yourself.
+function approval(extra = {}, who = { manager: "team", executive: "team", hr: "all" }) {
+  return [
+    { name: "approve", label: "Approve", from: ["pending"], to: "approved", who, notSelf: true,
+      decides: true, ask: "decision_note", ...extra },
+    { name: "reject", label: "Reject", from: ["pending"], to: "rejected", who, notSelf: true,
+      decides: true, ask: "decision_note", required: true, askLabel: "Reason" },
+  ]
+}
+
+const mine = { "*": "own" }
+const teamRead = { employee: "own", manager: "team", executive: "team", hr: "all", finance: "own", admin: "own" }
+const pendingOnly = (ctx, row) => row.status == "pending"
+
+async function tellManager(req, employeeId, message, link) {
+  const e = await one("SELECT manager_id FROM employees WHERE id = ?", [employeeId])
+  await notify(e?.manager_id, message, link, req.settings.offset)
+}
+
+const submitted = (label, link) => async (req, row, event) => {
+  await tellManager(req, row.employee_id, `${req.user.name} submitted a ${label}`, link)
+}
+
+export const resources = {
+  leave: {
+    title: "Leave", one: "leave request", table: "leave_requests", owner: "employee_id", status: "status",
+    read: teamRead, create: { hr: "all", "*": "own" }, update: mine, remove: mine, editable: pendingOnly,
+    fields: [
+      who(), f("leave_type_id", "Type", "ref", { ref: "leave_types", ...need }),
+      f("start_date", "From", "date", need), f("end_date", "To", "date", need),
+      f("days", "Working days", "int", ro), f("reason", "Reason"), statusField(), noteField,
+    ],
+    prepare: async (req, data, row) => {
+      const merged = { ...(row ?? {}), ...data }
+      if (merged.end_date < merged.start_date) { fail(400, "the end date is before the start date") }
+      if (merged.start_date.slice(0, 4) != merged.end_date.slice(0, 4)) {
+        fail(400, "file one request per calendar year")
+      }
+      const holidays = new Set((await rows("SELECT day FROM holidays")).map((h) => h.day))
+      data.days = workingDays(merged.start_date, merged.end_date, holidays)
+      if (data.days == 0) { fail(400, "there are no working days in that range") }
+      const overlap = await one(`SELECT id FROM leave_requests WHERE employee_id = ? AND id <> ?
+        AND status IN ('pending', 'approved') AND start_date <= ? AND end_date >= ?`,
+        [merged.employee_id, row?.id ?? 0, merged.end_date, merged.start_date])
+      if (overlap != null) { fail(409, "this overlaps another leave request") }
+      const balance = await leaveBalance(merged.employee_id, merged.leave_type_id,
+        merged.start_date.slice(0, 4), row?.id ?? 0)
+      if (balance.paid && data.days > balance.available) {
+        fail(400, `not enough leave: ${balance.available} day(s) available`)
+      }
+    },
+    after: submitted("leave request", "/m/leave"),
+    actions: [...approval({ guard: async (req, row) => {
+      // two requests filed at the same moment must not overdraw the balance
+      const balance = await leaveBalance(row.employee_id, row.leave_type_id, row.start_date.slice(0, 4))
+      if (balance.paid && balance.taken + row.days > balance.allowance) { fail(409, "not enough leave left to approve this") }
+    } }), {
+      name: "cancel", label: "Cancel", from: ["pending", "approved"], to: "cancelled", who: mine,
+      check: (ctx, row) => row.employee_id == ctx.me && row.start_date > today(ctx.offset),
+    }],
+  },
+
+  attendance: {
+    title: "Attendance records", one: "attendance record", table: "attendance", owner: "employee_id",
+    status: "status", order: "t.work_date DESC, t.id DESC",
+    read: teamRead, update: hrAll,
+    fields: [
+      who(), f("work_date", "Date", "date", ro), f("clock_in", "Clock in", "text", ro),
+      f("clock_out", "Clock out", "text", ro), f("minutes", "Minutes worked", "int", { upto: 1440 }),
+      f("late", "Late", "bool", ro), statusField(), noteField,
+    ],
+    actions: approval({ check: (ctx, row) => row.clock_out != null }),
+  },
+
+  timesheets: {
+    title: "Timesheets", one: "timesheet", table: "timesheets", owner: "employee_id", status: "status",
+    order: "t.week_start DESC, t.id DESC", read: teamRead, create: mine, update: mine, remove: mine,
+    editable: (ctx, row) => row.status != "approved",
+    fields: [
+      who(), f("week_start", "Week starting (Monday)", "date", need),
+      f("hours", "Hours", "number", need), f("notes", "Work done", "long"), statusField(), noteField,
+    ],
+    prepare: async (req, data, row) => {
+      const week = data.week_start ?? row.week_start
+      if (weekday(dayNumber(week)) != 1) { fail(400, "the week must start on a Monday") }
+      if ((data.hours ?? row.hours) > 100) { fail(400, "hours cannot exceed 100 in a week") }
+      if (row != null) { data.status = "pending" }
+    },
+    after: submitted("timesheet", "/m/timesheets"),
+    actions: approval(),
+  },
+
+  shifts: {
+    title: "Shift schedule", one: "shift", table: "shifts", owner: "employee_id",
+    order: "t.shift_date DESC, t.start_time", read: teamRead,
+    create: { manager: "team", executive: "team", hr: "all" },
+    update: { manager: "team", executive: "team", hr: "all" },
+    remove: { manager: "team", executive: "team", hr: "all" },
+    fields: [
+      who(), f("shift_date", "Date", "date", need), f("start_time", "Start", "time", need),
+      f("end_time", "End", "time", need), f("note", "Note"),
+    ],
+    after: async (req, row, event) => {
+      await notify(row.employee_id, `New shift on ${row.shift_date}`, "/m/shifts", req.settings.offset)
+    },
+  },
+
+  expenses: {
+    title: "Expense claims", one: "expense claim", table: "expenses", owner: "employee_id", status: "status",
+    read: { ...teamRead, finance: "all" }, create: mine, update: mine, remove: mine, editable: pendingOnly,
+    fields: [
+      who(), f("category", "Category", "select", { options: ["Travel", "Meals", "Supplies", "Training", "Other"], ...need }),
+      f("amount", "Amount", "money", need), f("expense_date", "Date", "date", need),
+      f("description", "Description", "text", need),
+      f("document_id", "Receipt (document #)", "int"), statusField(), noteField,
+    ],
+    prepare: async (req, data, row) => {
+      if (data.amount != null && data.amount == 0) { fail(400, "the amount must be more than zero") }
+      if (data.document_id != null) {
+        const doc = await one("SELECT employee_id FROM documents WHERE id = ?", [data.document_id])
+        if (doc == null || doc.employee_id != req.user.employee_id) { fail(400, "that receipt is not yours") }
+      }
+    },
+    after: submitted("expense claim", "/m/expenses"),
+    actions: approval({}, { manager: "team", executive: "team", finance: "all" }),
+  },
+
+  invoices: {
+    title: "Vendor invoices", one: "invoice", table: "invoices", status: "status",
+    read: { finance: "all", executive: "all" }, create: { finance: "all" }, update: { finance: "all" },
+    editable: pendingOnly,
+    fields: [
+      f("vendor", "Vendor", "text", need), f("reference", "Reference", "text", need),
+      f("amount", "Amount", "money", need), f("due_date", "Due", "date", need),
+      f("department_id", "Cost centre", "ref", { ref: "departments" }), statusField(),
+    ],
+    prepare: async (req, data, row) => {
+      if (row == null) { data.created_by = req.user.employee_id }
+      else { data.edited_by = req.user.employee_id }
+    },
+    actions: [
+      { name: "approve", label: "Approve", from: ["pending"], to: "approved", decides: true,
+        who: { finance: "all", executive: "all" },
+        check: (ctx, row) => row.created_by != ctx.me && row.edited_by != ctx.me },
+      { name: "pay", label: "Mark paid", from: ["approved"], to: "paid", who: { finance: "all" } },
+    ],
+  },
+
+  goals: {
+    title: "Goals", one: "goal", table: "goals", owner: "employee_id", status: "status",
+    read: teamRead, create: { employee: "own", manager: "team", executive: "team", hr: "all", finance: "own", admin: "own" },
+    update: { employee: "own", manager: "team", executive: "team", hr: "all", finance: "own", admin: "own" },
+    remove: mine, editable: (ctx, row) => row.status == "open",
+    fields: [
+      who(), f("title", "Goal", "text", need), f("description", "Description", "long"),
+      f("due_date", "Due", "date"), f("progress", "Progress %", "int", { upto: 100, initial: 0 }), statusField(),
+    ],
+    actions: [{ name: "achieve", label: "Mark achieved", from: ["open"], to: "achieved",
+      who: { "*": "own", manager: "team", executive: "team" } }],
+  },
+
+  reviews: {
+    title: "Performance reviews", one: "review", table: "reviews", owner: "employee_id", status: "status",
+    read: teamRead,
+    update: { employee: "own", manager: "team", executive: "team", hr: "all", finance: "own", admin: "own" },
+    editable: (ctx, row) => (row.status == "self_review" && row.employee_id == ctx.me) ||
+      (row.status == "manager_review" && row.employee_id != ctx.me),
+    fields: [
+      f("cycle_id", "Cycle", "ref", { ref: "review_cycles", ...ro }),
+      f("employee_id", "Employee", "ref", { ref: "employees", ...ro }),
+      f("reviewer_id", "Reviewer", "ref", { ref: "employees", ...ro }),
+      f("self_assessment", "Self assessment", "long", { write: (ctx, row) => row?.status == "self_review" }),
+      f("self_rating", "Self rating (1-5)", "int", { min: 1, upto: 5, write: (ctx, row) => row?.status == "self_review" }),
+      f("feedback", "Manager feedback", "long", { write: (ctx, row) => row?.status == "manager_review",
+        show: (ctx, row) => row == null || row.employee_id != ctx.me || row.status == "completed" }),
+      f("rating", "Rating (1-5)", "int", { min: 1, upto: 5, write: (ctx, row) => row?.status == "manager_review",
+        show: (ctx, row) => row == null || row.employee_id != ctx.me || row.status == "completed" }),
+      statusField(),
+    ],
+    actions: [
+      { name: "submit", label: "Submit self review", from: ["self_review"], to: "manager_review", who: mine,
+        check: (ctx, row) => row.employee_id == ctx.me,
+        guard: (req, row) => {
+          if (row.self_assessment == null || row.self_rating == null) { fail(400, "fill in your self review first") }
+        },
+        after: async (req, row) => { await tellManager(req, row.employee_id, `${req.user.name} finished a self review`, "/m/reviews") } },
+      { name: "complete", label: "Complete review", from: ["manager_review"], to: "completed",
+        who: { manager: "team", executive: "team", hr: "all" }, notSelf: true,
+        guard: (req, row) => {
+          if (row.feedback == null || row.rating == null) { fail(400, "add feedback and a rating first") }
+        },
+        after: async (req, row) => { await notify(row.employee_id, "Your performance review is ready", "/m/reviews", req.settings.offset) } },
+    ],
+  },
+
+  cycles: {
+    title: "Review cycles", one: "review cycle", table: "review_cycles", status: "status",
+    read: everyone, create: hrAll, update: hrAll, editable: (ctx, row) => row.status == "draft",
+    fields: [f("name", "Name", "text", need), f("start_date", "Start", "date", need), f("end_date", "End", "date", need), statusField()],
+    actions: [
+      { name: "launch", label: "Launch", from: ["draft"], to: "open", who: hrAll,
+        after: async (req, row) => {
+          await run(`INSERT IGNORE INTO reviews (cycle_id, employee_id, reviewer_id)
+            SELECT ?, id, manager_id FROM employees WHERE status IN ('active', 'probation')`, [row.id])
+          for (const e of await rows("SELECT id FROM employees WHERE status IN ('active', 'probation')")) {
+            await notify(e.id, `Review cycle '${row.name}' is open`, "/m/reviews", req.settings.offset)
+          }
+        } },
+      { name: "close", label: "Close", from: ["open"], to: "closed", who: hrAll },
+    ],
+  },
+
+  tasks: {
+    title: "Tasks and checklists", one: "task", table: "tasks", owner: "employee_id", status: "status",
+    order: "t.status DESC, t.due_date, t.id", read: teamRead,
+    create: { manager: "team", executive: "team", hr: "all" },
+    update: { manager: "team", executive: "team", hr: "all" },
+    remove: { manager: "team", executive: "team", hr: "all" },
+    fields: [
+      who(), f("title", "Task", "text", need),
+      f("kind", "Kind", "select", { options: ["general", "onboarding", "offboarding", "probation", "development"], initial: "general" }),
+      f("due_date", "Due", "date"), statusField(),
+    ],
+    after: async (req, row, event) => {
+      await notify(row.employee_id, `New task: ${row.title}`, "/m/tasks", req.settings.offset)
+    },
+    actions: [{ name: "done", label: "Mark done", from: ["open"], to: "done",
+      who: { "*": "own", manager: "team", executive: "team", hr: "all" } }],
+  },
+
+  letters: {
+    title: "HR letters", one: "letter request", table: "letters", owner: "employee_id", status: "status",
+    read: { "*": "own", hr: "all" }, create: mine, remove: mine, editable: pendingOnly,
+    fields: [
+      who(), f("kind", "Letter", "select", { options: ["Certificate of employment", "Certificate of employment with compensation"], ...need }),
+      f("purpose", "Purpose"), statusField(), f("body", "Letter text", "long", ro), noteField,
+    ],
+    actions: approval({ after: async (req, row) => {
+      await run("UPDATE letters SET body = ? WHERE id = ?", [await letterText(req, row), row.id])
+    } }, hrAll),
+  },
+
+  benefits: {
+    title: "Benefit plans", one: "benefit plan", table: "benefit_plans", order: "t.name",
+    read: everyone, create: hrAll, update: hrAll,
+    fields: [
+      f("name", "Plan", "text", need), f("description", "Description", "long"),
+      f("employee_cost", "Employee pays / month", "money", need),
+      f("employer_cost", "Company pays / month", "money", need), f("active", "Active", "bool", { initial: 1 }),
+    ],
+  },
+
+  enrollments: {
+    title: "Benefit enrolments", one: "enrolment", table: "enrollments", owner: "employee_id", status: "status",
+    read: { "*": "own", hr: "all", finance: "all" }, create: mine, remove: mine, editable: pendingOnly,
+    fields: [who(), f("plan_id", "Plan", "ref", { ref: "benefit_plans", ...need }), statusField(), noteField],
+    prepare: async (req, data, row) => {
+      const plan = await one("SELECT active FROM benefit_plans WHERE id = ?", [data.plan_id])
+      if (plan == null || plan.active != 1) { fail(400, "that plan is not open") }
+      const held = await one(`SELECT id FROM enrollments WHERE employee_id = ? AND plan_id = ?
+        AND status IN ('pending', 'approved')`, [data.employee_id, data.plan_id])
+      if (held != null) { fail(409, "you are already enrolled or waiting") }
+    },
+    actions: [...approval({}, hrAll),
+      { name: "end", label: "End coverage", from: ["approved"], to: "ended", who: hrAll }],
+  },
+
+  courses: {
+    title: "Course catalogue", one: "course", table: "courses", order: "t.title",
+    read: everyone, create: hrAll, update: hrAll,
+    fields: [f("title", "Course", "text", need), f("description", "Description", "long"),
+      f("hours", "Hours", "int", { initial: 1 }), f("link", "Link", "text", { max: 255 })],
+  },
+
+  learning: {
+    title: "Learning records", one: "assignment", table: "assignments", owner: "employee_id", status: "status",
+    read: teamRead, create: { manager: "team", executive: "team", hr: "all" },
+    remove: { manager: "team", executive: "team", hr: "all" }, editable: (ctx, row) => row.status == "assigned",
+    fields: [who(), f("course_id", "Course", "ref", { ref: "courses", ...need }), f("due_date", "Due", "date"), statusField()],
+    after: async (req, row, event) => {
+      await notify(row.employee_id, "A course was assigned to you", "/m/learning", req.settings.offset)
+    },
+    actions: [{ name: "complete", label: "Mark completed", from: ["assigned"], to: "completed", who: mine,
+      check: (ctx, row) => row.employee_id == ctx.me }],
+  },
+
+  requisitions: {
+    title: "Job requisitions", one: "requisition", table: "requisitions", owner: "employee_id", status: "status",
+    read: { manager: "own", hr: "all", executive: "all", finance: "all" },
+    create: { manager: "own", hr: "all", executive: "own" },
+    update: { manager: "own", hr: "all", executive: "own" }, editable: pendingOnly,
+    fields: [
+      f("employee_id", "Requested by", "ref", { ref: "employees", ...ro }), f("title", "Job title", "text", need),
+      f("department_id", "Department", "ref", { ref: "departments", ...need }),
+      f("headcount", "Openings", "int", { min: 1, upto: 100, initial: 1 }),
+      f("justification", "Justification", "long", need), statusField(), noteField,
+    ],
+    actions: [...approval({}, { executive: "all", hr: "all" }),
+      { name: "fill", label: "Mark filled", from: ["approved"], to: "filled", who: hrAll }],
+  },
+
+  candidates: {
+    title: "Candidate pipeline", one: "candidate", table: "candidates", status: "stage",
+    read: { hr: "all", executive: "all" }, create: hrAll, update: hrAll,
+    fields: [
+      f("requisition_id", "Requisition", "ref", { ref: "requisitions", ...need }),
+      f("name", "Name", "text", need), f("email", "Email", "text", need), f("notes", "Notes", "long"),
+      statusField("stage", "Stage"),
+    ],
+    actions: [
+      { name: "screen", label: "Screen", column: "stage", from: ["applied"], to: "screening", who: hrAll },
+      { name: "interview", label: "To interview", column: "stage", from: ["screening"], to: "interview", who: hrAll },
+      { name: "offer", label: "Make offer", column: "stage", from: ["interview"], to: "offer", who: { hr: "all", executive: "all" } },
+      { name: "hire", label: "Hired", column: "stage", from: ["offer"], to: "hired", who: hrAll },
+      { name: "drop", label: "Reject", column: "stage", from: ["applied", "screening", "interview", "offer"], to: "rejected", who: hrAll },
+    ],
+  },
+
+  interviews: {
+    title: "Interviews", one: "interview", table: "interviews", owner: "employee_id",
+    order: "t.day DESC, t.start_time", read: { "*": "own", hr: "all" }, create: hrAll,
+    update: { "*": "own", hr: "all" }, remove: hrAll,
+    fields: [
+      f("candidate_id", "Candidate", "ref", { ref: "candidates", write: staff, ...need }),
+      f("employee_id", "Interviewer", "ref", { ref: "employees", write: staff }),
+      f("day", "Date", "date", { write: staff, ...need }), f("start_time", "Time", "time", { write: staff, ...need }),
+      f("feedback", "Feedback", "long"),
+    ],
+    after: async (req, row, event) => {
+      await notify(row.employee_id, `You are interviewing on ${row.day}`, "/m/interviews", req.settings.offset)
+    },
+  },
+
+  cases: {
+    title: "Grievances and cases", one: "case", table: "cases", owner: "employee_id", status: "status",
+    read: { "*": "own", hr: "all" }, create: { "*": "own", hr: "all" }, update: hrAll,
+    editable: (ctx, row) => row.status != "resolved" && row.employee_id != ctx.me,
+    fields: [
+      who("Employee concerned"),
+      f("kind", "Kind", "select", { options: ["grievance", "disciplinary", "relations"], ...need,
+        write: (ctx, row) => row == null }),
+      f("subject", "Subject", "text", { ...need, write: (ctx, row) => row == null }),
+      f("details", "Details", "long", { ...need, write: (ctx, row) => row == null }),
+      f("hr_notes", "Private HR notes", "long", { write: (ctx, row) => staff(ctx) && row != null,
+        show: (ctx, row) => staff(ctx) && (row == null || row.employee_id != ctx.me) }),
+      f("resolution", "Resolution", "long", ro), statusField(),
+    ],
+    prepare: async (req, data, row) => {
+      if (row == null && req.user.role != "hr" && data.kind != "grievance") { fail(403, "you can only file a grievance") }
+    },
+    actions: [
+      { name: "investigate", label: "Investigate", from: ["open"], to: "investigating", who: hrAll, notSelf: true },
+      { name: "resolve", label: "Resolve", from: ["open", "investigating"], to: "resolved", who: hrAll,
+        notSelf: true, ask: "resolution", required: true, askLabel: "Resolution" },
+    ],
+  },
+
+  departments: {
+    title: "Departments", one: "department", table: "departments", order: "t.name",
+    read: everyone, create: hrAll, update: { hr: "all", finance: "all" },
+    fields: [
+      f("name", "Name", "text", { ...need, write: staff }), f("cost_center", "Cost centre"),
+      f("budget", "Annual salary budget", "money", { write: (ctx, row) => ["hr", "finance"].includes(ctx.user.role),
+        show: (ctx, row) => ["hr", "finance", "executive"].includes(ctx.user.role) }),
+      f("headcount_plan", "Planned headcount", "int", { initial: 0, write: staff }),
+    ],
+  },
+
+  positions: {
+    title: "Positions and succession", one: "position", table: "positions", order: "t.title",
+    read: everyone, create: hrAll, update: hrAll,
+    fields: [
+      f("title", "Title", "text", need), f("department_id", "Department", "ref", { ref: "departments" }),
+      f("grade", "Grade"), f("headcount", "Seats", "int", { initial: 1 }),
+      f("successor_id", "Successor", "ref", { ref: "employees",
+        show: (ctx, row) => ["hr", "manager", "executive"].includes(ctx.user.role) }),
+      f("competencies", "Competencies expected", "long"),
+    ],
+  },
+
+  leavetypes: {
+    title: "Leave types", one: "leave type", table: "leave_types", read: everyone, create: hrAll, update: hrAll,
+    fields: [f("name", "Name", "text", need), f("days_per_year", "Days per year", "int", { upto: 366, ...need }),
+      f("paid", "Paid", "bool", { initial: 1 })],
+  },
+
+  holidays: {
+    title: "Holidays", one: "holiday", table: "holidays", order: "t.day", read: everyone,
+    create: hrAll, update: hrAll, remove: hrAll,
+    fields: [f("day", "Date", "date", need), f("name", "Name", "text", need)],
+  },
+
+  surveys: {
+    title: "Survey questions", one: "survey", table: "surveys", read: hrAll, create: hrAll, update: hrAll,
+    fields: [f("question", "Question", "text", { max: 255, ...need }), f("active", "Open", "bool", { initial: 1 })],
+  },
+
+  payrules: {
+    title: "Tax and contribution rules", one: "pay rule", table: "pay_rules", order: "t.kind, t.min_amount, t.id",
+    read: { finance: "all", executive: "all", hr: "all" }, create: { finance: "all" }, update: { finance: "all" },
+    remove: { finance: "all" },
+    fields: [
+      f("kind", "Kind", "select", { options: ["contribution", "tax_bracket"], ...need }), f("name", "Name", "text", need),
+      f("min_amount", "From amount", "money", { initial: 0 }), f("max_amount", "Up to amount (0 = none)", "money", { initial: 0 }),
+      f("rate", "Employee rate (0.05 = 5%)", "number", { initial: 0 }),
+      f("employer_rate", "Employer rate", "number", { initial: 0 }), f("fixed", "Fixed amount", "money", { initial: 0 }),
+    ],
+    prepare: async (req, data, row) => {
+      if ((data.rate ?? 0) > 1 || (data.employer_rate ?? 0) > 1) { fail(400, "rates are fractions between 0 and 1") }
+    },
+  },
+}
+
+for (const [key, def] of Object.entries(resources)) { def.key = key }

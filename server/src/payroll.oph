@@ -1,0 +1,241 @@
+// Monthly payroll: calculate, approve, pay, export.
+import { Router, HttpError } from "../lib/phoenix/phoenix"
+import { pool, rows, one, run, insert, update } from "./db"
+import { roles, audit, notify } from "./auth"
+import { fail, intId, isDate, csv, money, dayNumber, dayText, workingDays } from "./util"
+
+function periodBounds(period) {
+  if (typeof period != "string" || period.length != 7 || !isDate(`${period}-01`)) {
+    fail(400, "period must look like 2026-12")
+  }
+  const first = `${period}-01`
+  let last = dayNumber(first) + 27
+  while (dayText(last + 1).slice(0, 7) == period) { last++ }
+  return { first, last: dayText(last) }
+}
+
+// All amounts are whole cents.
+export function calculate(input, rules) {
+  const { salary, allowance, workdays, paidDays, unpaidDays, benefits, reimbursements } = input
+  const basic = Math.round(salary * paidDays / workdays)
+  const allow = Math.round(allowance * paidDays / workdays)
+  const unpaid = Math.round(salary * unpaidDays / workdays)
+  const gross = basic + allow - unpaid
+
+  const contributions = []
+  let employee = 0
+  let employer = 0
+  for (const r of rules.filter((x) => x.kind == "contribution")) {
+    if (gross <= 0) { break }
+    let base = Math.max(gross, r.min_amount)
+    if (r.max_amount > 0) { base = Math.min(base, r.max_amount) }
+    const ee = Math.round(base * r.rate) + r.fixed
+    const er = Math.round(base * r.employer_rate)
+    contributions.push({ name: r.name, employee: ee, employer: er })
+    employee += ee
+    employer += er
+  }
+
+  const taxable = Math.max(0, gross - employee)
+  let tax = 0
+  for (const r of rules.filter((x) => x.kind == "tax_bracket")) {
+    if (taxable > r.min_amount && (r.max_amount == 0 || taxable <= r.max_amount)) {
+      tax = r.fixed + Math.round((taxable - r.min_amount) * r.rate)
+      break
+    }
+  }
+
+  // benefit premiums are collected only as far as the pay stretches
+  let left = Math.max(0, taxable - tax)
+  const collected = benefits.map((b) => {
+    const share = Math.min(b.employee, left)
+    left -= share
+    return { name: b.name, employee: share, employer: b.employer, uncollected: b.employee - share }
+  })
+  const benefitEmployee = collected.reduce((s, b) => s + b.employee, 0)
+  const benefitEmployer = benefits.reduce((s, b) => s + b.employer, 0)
+  return {
+    basic, allowance: allow, unpaid_leave: unpaid, gross, contributions: employee, tax,
+    benefits: benefitEmployee, reimbursements,
+    net: gross - employee - tax - benefitEmployee + reimbursements,
+    employer_cost: gross + employer + benefitEmployer,
+    lines: { contributions, benefits: collected },
+  }
+}
+
+async function generate(tx, runId, first, last) {
+  const rules = await rows("SELECT * FROM pay_rules ORDER BY kind, min_amount, id", [], tx)
+  const holidays = new Set((await rows("SELECT day FROM holidays", [], tx)).map((h) => h.day))
+  const workdays = workingDays(first, last, holidays)
+  const people = await rows(`SELECT * FROM employees WHERE hire_date <= ?
+    AND (end_date IS NULL OR end_date >= ?) AND salary > 0 AND (status <> 'terminated' OR end_date IS NOT NULL)`,
+    [last, first], tx)
+  if (people.length == 0) { fail(400, "there is nobody to pay in that period") }
+
+  for (const e of people) {
+    const from = e.hire_date > first ? e.hire_date : first
+    const to = e.end_date != null && e.end_date < last ? e.end_date : last
+    const leave = await rows(`SELECT r.start_date, r.end_date FROM leave_requests r
+      JOIN leave_types t ON t.id = r.leave_type_id WHERE r.employee_id = ? AND r.status = 'approved'
+      AND t.paid = 0 AND r.start_date <= ? AND r.end_date >= ?`, [e.id, to, from], tx)
+    let unpaidDays = 0
+    for (const l of leave) {
+      unpaidDays += workingDays(l.start_date > from ? l.start_date : from, l.end_date < to ? l.end_date : to, holidays)
+    }
+    const benefits = await rows(`SELECT p.name, p.employee_cost AS employee, p.employer_cost AS employer
+      FROM enrollments n JOIN benefit_plans p ON p.id = n.plan_id
+      WHERE n.employee_id = ? AND n.status = 'approved'`, [e.id], tx)
+    const claims = await rows(`SELECT id, amount FROM expenses WHERE employee_id = ? AND status = 'approved'
+      AND payroll_run_id IS NULL FOR UPDATE`, [e.id], tx)
+    const slip = calculate({
+      salary: e.salary, allowance: e.allowance, workdays, paidDays: workingDays(from, to, holidays),
+      unpaidDays, benefits, reimbursements: claims.reduce((s, c) => s + c.amount, 0),
+    }, rules)
+    if (slip.net < 0) { fail(400, `deductions exceed pay for ${e.emp_no}`) }
+    await insert("payslips", {
+      ...Object.without(slip, "lines"), breakdown: JSON.stringify(slip.lines), run_id: runId, employee_id: e.id, department_id: e.department_id,
+      // where to pay is fixed now, so it cannot be changed after approval
+      bank_name: e.bank_name, bank_account: e.bank_account,
+    }, tx)
+    for (const c of claims) { await run("UPDATE expenses SET payroll_run_id = ? WHERE id = ?", [runId, c.id], tx) }
+  }
+}
+
+async function loadRun(id) {
+  const found = await one("SELECT * FROM payroll_runs WHERE id = ?", [intId(id)])
+  if (found == null) { fail(404, "Not Found") }
+  return found
+}
+
+const viewers = roles("finance", "hr", "executive")
+const operators = roles("finance")
+
+export const payroll = Router()
+
+payroll.get("/runs", viewers, async (req, res) => {
+  const found = await rows(`SELECT r.*, COUNT(p.id) AS people, COALESCE(SUM(p.gross), 0) AS gross,
+      COALESCE(SUM(p.net), 0) AS net, COALESCE(SUM(p.employer_cost), 0) AS cost
+    FROM payroll_runs r LEFT JOIN payslips p ON p.run_id = r.id GROUP BY r.id ORDER BY r.period DESC`)
+  res.json(found.map((r) => ({
+    ...r, gross: Number.parse(`${r.gross}`), net: Number.parse(`${r.net}`), cost: Number.parse(`${r.cost}`),
+  })))
+})
+
+payroll.post("/runs", operators, async (req, res) => {
+  const { first, last } = periodBounds(req.body?.period)
+  const payDate = req.body?.pay_date ?? last
+  if (!isDate(payDate)) { fail(400, "pay date must be a date") }
+  const id = await pool.transaction(async (tx) => {
+    const runId = await insert("payroll_runs", {
+      period: req.body.period, pay_date: payDate, created_by: req.user.employee_id,
+    }, tx)
+    await generate(tx, runId, first, last)
+    return runId
+  })
+  await audit(req, "payroll_create", "payroll_runs", id)
+  res.status(201).json({ id })
+})
+
+payroll.delete("/runs/:id", operators, async (req, res) => {
+  const found = await loadRun(req.params.id)
+  await pool.transaction(async (tx) => {
+    const locked = await one("SELECT status FROM payroll_runs WHERE id = ? FOR UPDATE", [found.id], tx)
+    if (locked.status != "draft") { fail(409, "only a draft run can be deleted") }
+    await run("UPDATE expenses SET payroll_run_id = NULL WHERE payroll_run_id = ?", [found.id], tx)
+    await run("DELETE FROM payroll_runs WHERE id = ?", [found.id], tx)
+  })
+  await audit(req, "payroll_delete", "payroll_runs", found.id)
+  res.json({ ok: true })
+})
+
+// Whoever created a run cannot approve it.
+payroll.post("/runs/:id/approve", roles("finance", "executive"), async (req, res) => {
+  const found = await loadRun(req.params.id)
+  if (found.created_by == req.user.employee_id) { fail(403, "someone else must approve a run you created") }
+  const done = await run("UPDATE payroll_runs SET status = 'approved', approved_by = ? WHERE id = ? AND status = 'draft'",
+    [req.user.employee_id, found.id])
+  if (done.rowCount != 1) { fail(409, "this run is not a draft") }
+  await audit(req, "payroll_approve", "payroll_runs", found.id)
+  res.json({ ok: true })
+})
+
+payroll.post("/runs/:id/pay", operators, async (req, res) => {
+  const found = await loadRun(req.params.id)
+  await pool.transaction(async (tx) => {
+    const done = await run("UPDATE payroll_runs SET status = 'paid' WHERE id = ? AND status = 'approved'", [found.id], tx)
+    if (done.rowCount != 1) { fail(409, "approve the run before paying it") }
+    await run("UPDATE expenses SET status = 'reimbursed' WHERE payroll_run_id = ?", [found.id], tx)
+    for (const p of await rows("SELECT employee_id FROM payslips WHERE run_id = ?", [found.id], tx)) {
+      await notify(p.employee_id, `Your payslip for ${found.period} is ready`, "/payslips", req.settings.offset, tx)
+    }
+  })
+  await audit(req, "payroll_pay", "payroll_runs", found.id)
+  res.json({ ok: true })
+})
+
+const slipSql = `SELECT p.*, r.period, r.pay_date, r.status, e.emp_no,
+    CONCAT(e.first_name, ' ', e.last_name) AS employee, d.name AS department, d.cost_center
+  FROM payslips p JOIN payroll_runs r ON r.id = p.run_id JOIN employees e ON e.id = p.employee_id
+  LEFT JOIN departments d ON d.id = p.department_id`
+
+const withLines = (p) => ({
+  ...Object.without(p, "breakdown", "bank_name", "bank_account"), lines: JSON.parse(p.breakdown),
+})
+
+payroll.get("/runs/:id", viewers, async (req, res) => {
+  const found = await loadRun(req.params.id)
+  const slips = await rows(`${slipSql} WHERE p.run_id = ? ORDER BY employee`, [found.id])
+  res.json({ run: found, slips: slips.map(withLines) })
+})
+
+// My own payslips, once paid.
+payroll.get("/mine", async (req, res) => {
+  const slips = await rows(`${slipSql} WHERE p.employee_id = ? AND r.status = 'paid' ORDER BY r.period DESC`,
+    [req.user.employee_id])
+  res.json(slips.map(withLines))
+})
+
+function download(res, name, text) {
+  res.attachment(name).type("csv").send(text)
+}
+
+// A balanced journal for the general ledger.
+payroll.get("/runs/:id/journal.csv", operators, async (req, res) => {
+  const found = await loadRun(req.params.id)
+  if (found.status == "draft") { fail(409, "approve the run first") }
+  const totals = new Map()
+  const add = (center, account, debit, credit) => {
+    const key = `${center}|${account}`
+    const t = totals.get(key) ?? { center, account, debit: 0, credit: 0 }
+    t.debit += debit
+    t.credit += credit
+    totals.set(key, t)
+  }
+  for (const p of (await rows(`${slipSql} WHERE p.run_id = ?`, [found.id])).map(withLines)) {
+    const center = p.cost_center ?? "UNASSIGNED"
+    const erContrib = p.lines.contributions.reduce((s, c) => s + c.employer, 0)
+    const erBenefit = p.lines.benefits.reduce((s, b) => s + b.employer, 0)
+    add(center, "Salaries and wages", p.gross, 0)
+    add(center, "Employer contributions", erContrib, 0)
+    add(center, "Employee benefits", erBenefit, 0)
+    add(center, "Expense reimbursements", p.reimbursements, 0)
+    add(center, "Tax payable", 0, p.tax)
+    add(center, "Contributions payable", 0, p.contributions + erContrib)
+    add(center, "Benefits payable", 0, p.benefits + erBenefit)
+    add(center, "Net pay payable", 0, p.net)
+  }
+  await audit(req, "export_journal", "payroll_runs", found.id)
+  download(res, `journal-${found.period}.csv`, csv(["Period", "Cost centre", "Account", "Debit", "Credit"],
+    totals.values().map((t) => [found.period, t.center, t.account, money(t.debit), money(t.credit)])))
+})
+
+payroll.get("/runs/:id/bank.csv", operators, async (req, res) => {
+  const found = await loadRun(req.params.id)
+  if (found.status == "draft") { fail(409, "approve the run first") }
+  const list = await rows(`SELECT e.emp_no, CONCAT(e.first_name, ' ', e.last_name) AS employee, p.bank_name,
+      p.bank_account, p.net FROM payslips p JOIN employees e ON e.id = p.employee_id WHERE p.run_id = ?
+    ORDER BY e.emp_no`, [found.id])
+  await audit(req, "export_bank_file", "payroll_runs", found.id)
+  download(res, `bank-${found.period}.csv`, csv(["Employee no", "Name", "Bank", "Account", "Amount"],
+    list.map((p) => [p.emp_no, p.employee, p.bank_name, p.bank_account, money(p.net)])))
+})

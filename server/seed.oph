@@ -1,0 +1,100 @@
+// Creates the tables and starting data.
+//   ophir server/seed.oph            demo company with sample people
+//   ADMIN_EMAIL=.. ADMIN_PASSWORD=.. HR_EMAIL=.. HR_PASSWORD=.. ophir server/seed.oph empty
+import fs from "fs"
+import path from "path"
+import { pool, one, run, insert } from "./src/db"
+import { hashPassword, strongEnough } from "./src/auth"
+import { today, dayNumber, dayText } from "./src/util"
+
+const here = path.dirname(path.resolve(process.argv[0]))
+await pool.exec(fs.readFile(path.join(here, "schema.sql")))
+const empty = process.argv.includes("empty")
+if (await one("SELECT id FROM users LIMIT 1") != null) {
+  console.log("The database already has users; nothing to do.")
+  await pool.close()
+  process.exit(0)
+}
+
+for (const [k, v] of [["company", "Arcane Demo Co"], ["currency", "PHP"], ["tz_offset", "480"], ["work_start", "09:00"]]) {
+  await run("INSERT IGNORE INTO settings (k, v) VALUES (?, ?)", [k, v])
+}
+for (const [name, days, paid] of [["Vacation", 15, 1], ["Sick", 10, 1], ["Unpaid", 30, 0]]) {
+  await insert("leave_types", { name, days_per_year: days, paid })
+}
+
+// SAMPLE figures only. Replace them with the rules that apply to you before paying anyone.
+const cents = (n) => n * 100
+for (const r of [
+  { kind: "contribution", name: "Social insurance (sample)", max_amount: cents(30000), rate: 0.045, employer_rate: 0.09 },
+  { kind: "contribution", name: "Health insurance (sample)", max_amount: cents(100000), rate: 0.025, employer_rate: 0.025 },
+  { kind: "tax_bracket", name: "Band 1 (sample)", min_amount: 0, max_amount: cents(20000) },
+  { kind: "tax_bracket", name: "Band 2 (sample)", min_amount: cents(20000), max_amount: cents(60000), rate: 0.15 },
+  { kind: "tax_bracket", name: "Band 3 (sample)", min_amount: cents(60000), rate: 0.25, fixed: cents(6000) },
+]) { await insert("pay_rules", r) }
+
+async function person(p, role, password, mustChange = 0) {
+  const n = await one("SELECT COALESCE(MAX(id), 0) + 1 AS n FROM employees")
+  const id = await insert("employees", { ...p, emp_no: `E${`${n.n}`.padStart(4, "0")}` })
+  await insert("users", { employee_id: id, email: p.email, password_hash: hashPassword(password), role, must_change: mustChange })
+  return id
+}
+
+const day = today(480)
+
+if (empty) {
+  const accounts = [["admin", "System", "Administrator", process.env.ADMIN_EMAIL, process.env.ADMIN_PASSWORD],
+    ["hr", "HR", "Officer", process.env.HR_EMAIL, process.env.HR_PASSWORD]]
+  // check everything before creating anything
+  for (const [role, first, last, email, password] of accounts) {
+    if (email == null) { throw new Error("set ADMIN_EMAIL, ADMIN_PASSWORD, HR_EMAIL and HR_PASSWORD") }
+    strongEnough(password)
+  }
+  for (const [role, first, last, email, password] of accounts) {
+    await person({ first_name: first, last_name: last, email: email.toLowerCase(), hire_date: day, status: "active" },
+      role, password, 1)
+  }
+  console.log("Administrator and HR accounts created. Both must change their password at first sign in.")
+} else {
+  const demo = process.env.DEMO_PASSWORD ?? "Arcane-demo-2026"
+  const department = async (name, cost_center, budget, plan) =>
+    await insert("departments", { name, cost_center, budget: cents(budget), headcount_plan: plan })
+  const exec = await department("Executive", "CC100", 4_000_000, 2)
+  const hr = await department("People", "CC200", 2_000_000, 2)
+  const fin = await department("Finance", "CC300", 2_000_000, 2)
+  const eng = await department("Engineering", "CC400", 6_000_000, 6)
+  const position = async (title, department_id) => await insert("positions", { title, department_id })
+  const roles = {
+    ceo: await position("Chief Executive", exec), hr: await position("HR Manager", hr),
+    fin: await position("Finance Officer", fin), lead: await position("Engineering Manager", eng),
+    dev: await position("Software Engineer", eng), admin: await position("Systems Administrator", eng),
+  }
+  const make = async (first, last, email, role, department_id, position_id, manager_id, salary, gender) =>
+    await person({
+      first_name: first, last_name: last, email, department_id, position_id, manager_id, gender,
+      salary: cents(salary), allowance: cents(2000), hire_date: "2024-03-01", status: "active",
+      location: "Manila", bank_name: "Sample Bank", bank_account: `000-${first.toLowerCase()}`,
+    }, role, demo)
+
+  const boss = await make("Elena", "Reyes", "exec@arcane.test", "executive", exec, roles.ceo, null, 250000, "female")
+  const helen = await make("Hana", "Santos", "hr@arcane.test", "hr", hr, roles.hr, boss, 90000, "female")
+  await make("Felix", "Cruz", "finance@arcane.test", "finance", fin, roles.fin, boss, 85000, "male")
+  const lead = await make("Marco", "Dela Cruz", "manager@arcane.test", "manager", eng, roles.lead, boss, 140000, "male")
+  const dev = await make("Ana", "Lim", "employee@arcane.test", "employee", eng, roles.dev, lead, 75000, "female")
+  await make("Ben", "Torres", "ben@arcane.test", "employee", eng, roles.dev, lead, 68000, "male")
+  await make("Ada", "Ramos", "admin@arcane.test", "admin", eng, roles.admin, lead, 80000, "female")
+
+  await insert("benefit_plans", { name: "Health plan (HMO)", description: "Medical and dental cover", employee_cost: cents(500), employer_cost: cents(1800) })
+  await insert("courses", { title: "Security awareness", description: "Phishing, passwords and data handling", hours: 2 })
+  await insert("courses", { title: "Data privacy basics", description: "Handling personal information", hours: 1 })
+  await insert("assignments", { employee_id: dev, course_id: 1, due_date: dayText(dayNumber(day) + 14) })
+  await insert("posts", { kind: "announcement", title: "Welcome to Arcane", body: "Leave, pay, claims and more are now in one place.", published: day })
+  await insert("posts", { kind: "policy", title: "Code of conduct", body: "Treat each other with respect. Declare conflicts of interest. Protect company and personal data.", needs_ack: 1, published: day })
+  await insert("surveys", { question: "How supported do you feel at work this month?" })
+  await insert("goals", { employee_id: dev, title: "Ship the mobile time clock", progress: 40, due_date: dayText(dayNumber(day) + 60) })
+  await insert("tasks", { employee_id: dev, title: "Update your emergency contact", due_date: dayText(dayNumber(day) + 7) })
+  await insert("requisitions", { employee_id: lead, title: "Backend engineer", department_id: eng, justification: "Growing API workload" })
+  console.log(`Demo data created. All demo accounts use the password: ${demo}`)
+  console.log("exec@ hr@ finance@ manager@ employee@ ben@ admin@  (arcane.test)")
+}
+await pool.close()

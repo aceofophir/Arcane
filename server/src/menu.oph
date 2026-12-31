@@ -1,0 +1,43 @@
+// The navigation each role sees. The server still checks every request.
+const item = (to, label) => ({ to, label })
+const module = (key, label) => item(`/m/${key}`, label)
+
+export function menuFor(role) {
+  const is = (...list) => list.includes(role)
+  const groups = [{
+    title: "Me",
+    items: [item("/", "Home"), item("/profile", "My profile"), item("/attendance", "Time clock"),
+      module("leave", "Leave"), module("timesheets", "Timesheets"), item("/payslips", "Payslips"),
+      module("expenses", "Expenses"), module("enrollments", "Benefits"), module("benefits", "Benefit plans"),
+      item("/documents", "Documents"), item("/news", "News and policies"), module("tasks", "Tasks"),
+      module("learning", "Learning"), module("courses", "Courses"), module("goals", "Goals"),
+      module("reviews", "Reviews"), module("letters", "HR letters"), module("cases", "Grievances"),
+      item("/surveys", "Surveys"), item("/directory", "Directory and org chart")],
+  }]
+  const team = []
+  if (is("manager", "executive", "hr")) {
+    team.push(module("shifts", "Shifts"), module("attendance", "Attendance approval"), module("requisitions", "Requisitions"))
+  } else {
+    team.push(module("shifts", "My shifts"), module("attendance", "My attendance"))
+  }
+  team.push(module("interviews", "Interviews"))
+  groups.push({ title: is("manager", "executive", "hr") ? "Team" : "Schedule", items: team })
+  if (is("hr")) {
+    groups.push({ title: "Human resources", items: [item("/people", "Employee records"), module("candidates", "Recruitment"),
+      module("cycles", "Review cycles"), module("surveys", "Survey questions"), module("departments", "Departments"),
+      module("positions", "Positions"), module("leavetypes", "Leave types"), module("holidays", "Holidays"),
+      item("/audit", "Audit trail")] })
+  }
+  if (is("finance", "hr", "executive")) {
+    const items = [item("/payroll", "Payroll"), module("payrules", "Pay rules")]
+    if (is("finance", "executive")) { items.push(module("invoices", "Vendor invoices")) }
+    if (is("finance")) { items.push(module("departments", "Cost centres and budgets")) }
+    if (is("executive")) { items.push(module("candidates", "Talent pipeline")) }
+    groups.push({ title: "Finance", items })
+  }
+  if (is("hr", "executive", "finance")) { groups.push({ title: "Insight", items: [item("/analytics", "Analytics")] }) }
+  if (is("admin")) {
+    groups.push({ title: "Administration", items: [item("/admin", "Users and settings"), item("/audit", "Audit trail")] })
+  }
+  return groups
+}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arcane</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23143642'/%3E%3Cpath d='M8 24 16 7l8 17h-4l-4-9-4 9z' fill='%23f2b552'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div id="app" a-cloak>
+    <a class="skip" href="#main" rel="external">Skip to content</a>
+    <header class="top" a-if="session.user">
+      <button class="menu-button" @click="open = !open" :aria-expanded="String(open)">Menu</button>
+      <a class="brand" href="/">Arcane</a>
+      <span class="company">{{ session.company }}</span>
+      <a class="inbox" href="/notifications">Inbox <b a-if="session.unread">{{ session.unread }}</b></a>
+      <span class="who">{{ session.user.name }}</span>
+      <button class="link" @click="signOut()">Sign out</button>
+    </header>
+    <nav class="side" a-if="session.user" :class="{ open: open }" aria-label="Main">
+      <div class="group" a-for="group in session.menu" a-key="group.title">
+        <h2>{{ group.title }}</h2>
+        <a a-for="item in group.items" a-key="item.to" href="{{ item.to }}" @click="open = false"
+           :aria-current="path === item.to ? 'page' : null">{{ item.label }}</a>
+      </div>
+    </nav>
+    <main id="main" :class="{ bare: !session.user }"><router-view></router-view></main>
+    <div class="toast" role="status" :class="{ error: toast.error }" a-if="toast.message">{{ toast.message }}</div>
+  </div>
+  <style>[a-cloak] { display: none !important }</style>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

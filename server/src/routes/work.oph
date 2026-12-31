@@ -1,0 +1,264 @@
+// Time clock, documents, news and policies, surveys, notifications, calendar.
+import fs from "fs"
+import path from "path"
+import crypto from "crypto"
+import { Router, multipart } from "../../lib/phoenix/phoenix"
+import { pool, rows, one, run, insert, update } from "../db"
+import { roles, audit, notify, reportIds } from "../auth"
+import { fail, text, intId, stamp, today, dayNumber, dayText } from "../util"
+import { config } from "../config"
+import { balances } from "../hr"
+
+export const work = Router()
+
+// ---- time clock ---------------------------------------------------------------
+const minutesBetween = (a, b) =>
+  Math.floor((Date.parse(`${b.replace(" ", "T")}Z`) - Date.parse(`${a.replace(" ", "T")}Z`)) / 60_000)
+
+// Today's record, or an overnight one that is still open.
+async function openRecord(req) {
+  const day = today(req.settings.offset)
+  const me = req.user.employee_id
+  const current = await one("SELECT * FROM attendance WHERE employee_id = ? AND work_date = ?", [me, day])
+  if (current != null) { return current }
+  const earlier = await one(`SELECT * FROM attendance WHERE employee_id = ? AND work_date = ? AND clock_out IS NULL`,
+    [me, dayText(dayNumber(day) - 1)])
+  // after 16 hours it is a forgotten clock-out, not a night shift
+  return earlier != null && minutesBetween(earlier.clock_in, stamp(req.settings.offset)) <= 960 ? earlier : null
+}
+
+work.get("/clock", async (req, res) => {
+  const recent = await rows("SELECT * FROM attendance WHERE employee_id = ? ORDER BY work_date DESC LIMIT 30",
+    [req.user.employee_id])
+  res.json({ current: await openRecord(req), recent, now: stamp(req.settings.offset) })
+})
+
+work.post("/clock", async (req, res) => {
+  const now = stamp(req.settings.offset)
+  const record = await openRecord(req)
+  if (record == null) {
+    await insert("attendance", {
+      employee_id: req.user.employee_id, work_date: now.slice(0, 10), clock_in: now,
+      late: now.slice(11, 16) > req.settings.work_start ? 1 : 0,
+    })
+    return res.json({ clocked: "in" })
+  }
+  if (record.clock_out != null) { fail(409, "you have already clocked out today") }
+  await run("UPDATE attendance SET clock_out = ?, minutes = ? WHERE id = ? AND clock_out IS NULL",
+    [now, minutesBetween(record.clock_in, now), record.id])
+  res.json({ clocked: "out" })
+})
+
+// ---- documents ----------------------------------------------------------------
+const TYPES = {
+  ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+  ".txt": "text/plain", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+const CATEGORIES = ["contract", "identification", "receipt", "certificate", "policy", "other"]
+const upload = multipart({ dest: config.uploads, limits: { fileSize: 8_000_000, files: 1, fields: 10, fieldSize: 500 } })
+
+async function mayRead(req, doc) {
+  if (doc.employee_id == null || doc.employee_id == req.user.employee_id || req.user.role == "hr") { return true }
+  // a receipt can be opened by whoever approves or pays its claim
+  const claim = await one("SELECT employee_id FROM expenses WHERE document_id = ? AND employee_id = ?",
+    [doc.id, doc.employee_id])
+  if (claim == null) { return false }
+  if (req.user.role == "finance") { return true }
+  return ["manager", "executive"].includes(req.user.role) &&
+    (await reportIds(req.user.employee_id)).includes(claim.employee_id)
+}
+
+work.get("/documents", async (req, res) => {
+  const hr = req.user.role == "hr"
+  res.json(await rows(`SELECT d.id, d.employee_id, d.title, d.category, d.filename, d.size, d.uploaded_at,
+      d.needs_signature, d.signed_name, d.signed_at, CONCAT(e.first_name, ' ', e.last_name) AS employee
+    FROM documents d LEFT JOIN employees e ON e.id = d.employee_id
+    ${hr ? "" : "WHERE d.employee_id IS NULL OR d.employee_id = ?"} ORDER BY d.id DESC LIMIT 1000`,
+    hr ? [] : [req.user.employee_id]))
+})
+
+work.post("/documents", upload.single("file"), async (req, res) => {
+  const file = req.file
+  if (file == null) { fail(400, "choose a file") }
+  try {
+    const extension = path.extname(file.originalname).toLowerCase()
+    const mime = TYPES[extension]
+    if (mime == null) { fail(400, "allowed files: PDF, PNG, JPG, TXT, DOCX") }
+    const category = req.body.category ?? "other"
+    if (!CATEGORIES.includes(category)) { fail(400, "unknown category") }
+    let owner = req.user.employee_id
+    let signature = 0
+    if (req.user.role == "hr") {
+      const asked = req.body.employee_id
+      if (asked == "company") { owner = null }
+      else if (asked != null && asked != "") { owner = intId(asked) }
+      signature = req.body.needs_signature == "true" && owner != null ? 1 : 0
+    }
+    if (owner != null && await one("SELECT id FROM employees WHERE id = ?", [owner]) == null) { fail(400, "no such employee") }
+    const id = await insert("documents", {
+      employee_id: owner, title: text(req.body.title ?? file.originalname, "title", 160), category,
+      filename: path.basename(file.originalname).slice(0, 200), mime, size: file.size, stored: file.filename,
+      sha256: crypto.hash("sha256", fs.readFile(file.path)), uploaded_by: req.user.employee_id,
+      uploaded_at: stamp(req.settings.offset), needs_signature: signature,
+    })
+    if (signature == 1) { await notify(owner, "A document needs your signature", "/documents", req.settings.offset) }
+    await audit(req, "upload", "documents", id)
+    res.status(201).json({ id })
+  } catch (e) {
+    fs.unlink(file.path)
+    throw e
+  }
+})
+
+async function findDocument(req) {
+  const doc = await one("SELECT * FROM documents WHERE id = ?", [intId(req.params.id)])
+  if (doc == null || !(await mayRead(req, doc))) { fail(404, "Not Found") }
+  return doc
+}
+
+work.get("/documents/:id/file", async (req, res) => {
+  const doc = await findDocument(req)
+  await audit(req, "download", "documents", doc.id)
+  res.attachment(doc.filename).set("Content-Type", doc.mime)
+  res.sendFile(path.join(config.uploads, doc.stored))
+})
+
+// A typed-name signature, recorded with the time and the file's fingerprint.
+work.post("/documents/:id/sign", async (req, res) => {
+  const doc = await findDocument(req)
+  if (doc.employee_id != req.user.employee_id || doc.needs_signature != 1) { fail(403, "this is not yours to sign") }
+  const typed = text(req.body?.name, "your full name", 160)
+  if (typed.toLowerCase() != req.user.name.toLowerCase()) { fail(400, `type your name as: ${req.user.name}`) }
+  const done = await run("UPDATE documents SET signed_name = ?, signed_at = ? WHERE id = ? AND signed_at IS NULL",
+    [typed, stamp(req.settings.offset), doc.id])
+  if (done.rowCount != 1) { fail(409, "already signed") }
+  await audit(req, "sign", "documents", doc.id, { sha256: doc.sha256 })
+  res.json({ ok: true })
+})
+
+work.delete("/documents/:id", async (req, res) => {
+  const doc = await findDocument(req)
+  if (doc.signed_at != null) { fail(409, "signed documents are kept") }
+  const own = doc.employee_id == req.user.employee_id && doc.uploaded_by == req.user.employee_id
+  if (!(own || req.user.role == "hr")) { fail(403, "you cannot delete this") }
+  if (await one("SELECT id FROM expenses WHERE document_id = ?", [doc.id]) != null) {
+    fail(409, "this is the receipt of an expense claim")
+  }
+  await run("DELETE FROM documents WHERE id = ?", [doc.id])
+  const file = path.join(config.uploads, doc.stored)
+  if (fs.exists(file)) { fs.unlink(file) }
+  await audit(req, "delete", "documents", doc.id)
+  res.json({ ok: true })
+})
+
+// ---- announcements, policies and handbooks -------------------------------------
+work.get("/posts", async (req, res) => {
+  res.json(await rows(`SELECT p.*, a.at AS acknowledged_at,
+      (SELECT COUNT(*) FROM acks x WHERE x.post_id = p.id) AS ack_count
+    FROM posts p LEFT JOIN acks a ON a.post_id = p.id AND a.employee_id = ?
+    ORDER BY p.published DESC, p.id DESC`, [req.user.employee_id]))
+})
+
+work.post("/posts", roles("hr"), async (req, res) => {
+  const kind = req.body?.kind
+  if (!["announcement", "policy", "handbook"].includes(kind)) { fail(400, "unknown kind") }
+  const id = await insert("posts", {
+    kind, title: text(req.body.title, "title", 160), body: text(req.body.body, "text", 20_000),
+    needs_ack: req.body.needs_ack == true ? 1 : 0, published: today(req.settings.offset),
+  })
+  for (const e of await rows("SELECT id FROM employees WHERE status <> 'terminated'")) {
+    await notify(e.id, `New ${kind}: ${req.body.title}`, "/news", req.settings.offset)
+  }
+  await audit(req, "publish", "posts", id)
+  res.status(201).json({ id })
+})
+
+work.delete("/posts/:id", roles("hr"), async (req, res) => {
+  const id = intId(req.params.id)
+  await run("DELETE FROM posts WHERE id = ?", [id])
+  await audit(req, "delete", "posts", id)
+  res.json({ ok: true })
+})
+
+work.post("/posts/:id/ack", async (req, res) => {
+  const id = intId(req.params.id)
+  if (await one("SELECT id FROM posts WHERE id = ?", [id]) == null) { fail(404, "Not Found") }
+  await run("INSERT IGNORE INTO acks (post_id, employee_id, at) VALUES (?, ?, ?)",
+    [id, req.user.employee_id, stamp(req.settings.offset)])
+  res.json({ ok: true })
+})
+
+// ---- anonymous pulse surveys ----------------------------------------------------
+work.get("/pulse", async (req, res) => {
+  const open = await rows(`SELECT id, question FROM surveys s WHERE active = 1 AND NOT EXISTS
+    (SELECT 1 FROM survey_voters v WHERE v.survey_id = s.id AND v.employee_id = ?)`, [req.user.employee_id])
+  let results = null
+  if (["hr", "executive"].includes(req.user.role)) {
+    results = []
+    for (const s of await rows("SELECT id, question FROM surveys ORDER BY id DESC")) {
+      const answers = await rows("SELECT rating, comment FROM survey_answers WHERE survey_id = ?", [s.id])
+      // fewer than three answers could identify people
+      const enough = answers.length >= 3
+      results.push({
+        ...s, responses: answers.length,
+        average: enough ? (answers.reduce((a, x) => a + x.rating, 0) / answers.length).toFixed(1) : null,
+        comments: enough ? answers.map((a) => a.comment).filter((c) => c != null) : [],
+      })
+    }
+  }
+  res.json({ open, results })
+})
+
+work.post("/pulse/:id", async (req, res) => {
+  const id = intId(req.params.id)
+  const rating = req.body?.rating
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) { fail(400, "rate from 1 to 5") }
+  if (await one("SELECT id FROM surveys WHERE id = ? AND active = 1", [id]) == null) { fail(404, "Not Found") }
+  const comment = text(req.body.comment, "comment", 1000, false)
+  // who answered and what was answered are stored apart, with nothing linking them
+  await pool.transaction(async (tx) => {
+    await insert("survey_voters", { survey_id: id, employee_id: req.user.employee_id }, tx)
+    await insert("survey_answers", { id: crypto.randomHex(16), survey_id: id, rating, comment }, tx)
+  })
+  res.status(201).json({ ok: true })
+})
+
+// ---- notifications ---------------------------------------------------------------
+work.get("/notifications", async (req, res) => {
+  res.json(await rows("SELECT * FROM notifications WHERE employee_id = ? ORDER BY id DESC LIMIT 50",
+    [req.user.employee_id]))
+})
+
+work.post("/notifications/read", async (req, res) => {
+  await run("UPDATE notifications SET seen = 1 WHERE employee_id = ?", [req.user.employee_id])
+  res.json({ ok: true })
+})
+
+// ---- calendar export (leave, shifts, interviews) ----------------------------------
+const icsText = (s) => String(s).replaceAll("\\", "\\\\").replaceAll(";", "\\;").replaceAll(",", "\\,")
+  .replaceAll("\r", "").replaceAll("\n", "\\n")
+const icsDate = (d) => d.replaceAll("-", "")
+
+work.get("/calendar.ics", async (req, res) => {
+  const me = req.user.employee_id
+  const events = []
+  const add = (uid, summary, start, end) => events.push(["BEGIN:VEVENT", `UID:${uid}@arcane`,
+    `DTSTAMP:${stamp(0).replaceAll("-", "").replaceAll(":", "").replace(" ", "T")}Z`,
+    start, end, `SUMMARY:${icsText(summary)}`, "END:VEVENT"].join("\r\n"))
+  for (const l of await rows("SELECT * FROM leave_requests WHERE employee_id = ? AND status = 'approved'", [me])) {
+    add(`leave-${l.id}`, "Leave", `DTSTART;VALUE=DATE:${icsDate(l.start_date)}`,
+      `DTEND;VALUE=DATE:${icsDate(dayText(dayNumber(l.end_date) + 1))}`)
+  }
+  for (const s of await rows("SELECT * FROM shifts WHERE employee_id = ?", [me])) {
+    // an end before the start means the shift runs past midnight
+    const endDay = s.end_time <= s.start_time ? dayText(dayNumber(s.shift_date) + 1) : s.shift_date
+    add(`shift-${s.id}`, s.note ?? "Shift", `DTSTART:${icsDate(s.shift_date)}T${s.start_time.replace(":", "")}00`,
+      `DTEND:${icsDate(endDay)}T${s.end_time.replace(":", "")}00`)
+  }
+  for (const i of await rows(`SELECT i.*, c.name FROM interviews i JOIN candidates c ON c.id = i.candidate_id
+      WHERE i.employee_id = ?`, [me])) {
+    add(`interview-${i.id}`, `Interview: ${i.name}`, `DTSTART:${icsDate(i.day)}T${i.start_time.replace(":", "")}00`, "DURATION:PT1H")
+  }
+  res.attachment("arcane.ics").set("Content-Type", "text/calendar; charset=utf-8")
+    .send(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Arcane//EN", ...events, "END:VCALENDAR", ""].join("\r\n"))
+})
