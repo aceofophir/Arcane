@@ -111,3 +111,6 @@ server/src/payroll.oph    pay calculation
 server/src/routes/        sign in, people, time and documents, analytics and admin
 web/src/pages/            screens (module.js draws every module from server metadata)
 ```
+---
+
+<img width="836" height="470" alt="Neon Phoenix PALM Stack Wallpaper" src="https://github.com/user-attachments/assets/d1cd7a39-efb4-4b16-b3ab-2c442170405e" />
