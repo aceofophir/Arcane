@@ -113,4 +113,5 @@ web/src/pages/            screens (module.js draws every module from server meta
 ```
 ---
 
-<img width="836" height="470" alt="Neon Phoenix PALM Stack Wallpaper" src="https://github.com/user-attachments/assets/d1cd7a39-efb4-4b16-b3ab-2c442170405e" />
+<img width="834" height="472" alt="PALM" src="https://github.com/user-attachments/assets/93aa216d-ae9b-4a5d-a4d5-3f3402d9bc84" />
+
