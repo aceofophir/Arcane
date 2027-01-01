@@ -1,3 +1,5 @@
+<img width="522" height="455" alt="hr" src="https://github.com/user-attachments/assets/cbec8181-aa9d-413a-9e83-9baf2d932a89" />
+
 # Arcane
 
 An HR suite. The REST API is written in [OphirScript](https://github.com/aceofophir/ophirscript) with [Phoenix](https://github.com/aceofophir/phoenix), data is in MariaDB through
