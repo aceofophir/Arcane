@@ -1,8 +1,14 @@
 // Settings from the environment.
 const env = process.env
 
+const workers = env.WORKERS == null ? null : Number.parse(env.WORKERS)
+if (env.WORKERS != null && (workers == null || !Number.isInteger(workers) || workers < 1 || workers > 64)) {
+  throw new Error("WORKERS must be a whole number from 1 to 64")
+}
+
 export const config = {
   database: env.DATABASE_URL ?? "mariadb://arcane:arcane@127.0.0.1:3306/arcane",
+  workers,                  // null: one per core, up to 8
   port: Number.parse(env.PORT ?? "3000"),
   host: env.HOST ?? "127.0.0.1",
   uploads: env.UPLOAD_DIR ?? "data/uploads",

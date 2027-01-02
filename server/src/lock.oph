@@ -1,0 +1,41 @@
+// Runs the jobs that share a key one at a time, so "check, then write" cannot be raced.
+// The lock lives in MariaDB, so it holds across every worker process, and MariaDB drops it
+// by itself if a worker dies.
+import { createPool } from "../lib/scepter/scepter"
+import { config } from "./config"
+import { fail } from "./util"
+
+// Lock holders have their own connections: waiting for a lock must not starve the queries
+// of whoever holds it. Jobs run under a lock must not take a second lock.
+const locks = createPool(config.database, { max: 3, queryTimeout: 15_000 })
+const queues = new Map()
+
+// GET_LOCK names are shared by the whole database server, so include our database.
+const NAME = "SHA2(CONCAT(DATABASE(), ':', ?), 224)"
+
+function held(key, work) {
+  return locks.withConnection(async (conn) => {
+    const got = (await conn.query(`SELECT GET_LOCK(${NAME}, 10) AS ok`, [key])).rows[0].ok
+    if (got != 1) { fail(503, "busy, please try again") }
+    try {
+      return await work()
+    } finally {
+      await conn.query(`SELECT RELEASE_LOCK(${NAME})`, [key])
+    }
+  })
+}
+
+// Jobs in this process line up here first, so each key uses at most one connection.
+export async function exclusively(key, work) {
+  const before = queues.get(key)
+  let release = null
+  const mine = new Promise((resolve) => { release = resolve })
+  queues.set(key, mine)
+  if (before != null) { await before }
+  try {
+    return await held(key, work)
+  } finally {
+    release()
+    if (queues.get(key) == mine) { queues.remove(key) }
+  }
+}

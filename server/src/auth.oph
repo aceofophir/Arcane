@@ -3,7 +3,8 @@ import crypto from "crypto"
 import bytes from "bytes"
 import { one, run, insert, rows, pool } from "./db"
 import { config } from "./config"
-import { fail, stamp, exclusively } from "./util"
+import { fail, stamp } from "./util"
+import { exclusively } from "./lock"
 
 const ROUNDS = 120_000
 

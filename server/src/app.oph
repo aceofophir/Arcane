@@ -17,6 +17,7 @@ import { people } from "./routes/people"
 import { work } from "./routes/work"
 import { insight } from "./routes/insight"
 import { payroll } from "./payroll"
+import { serve } from "./serve"
 
 export const app = phoenix()
 
@@ -100,4 +101,4 @@ app.use((err, req, res, next) => {
 })
 
 fs.mkdir(config.uploads)
-app.listen(config.port, config.host, (port) => console.log(`Arcane API on http://${config.host}:${port}`))
+serve(app)

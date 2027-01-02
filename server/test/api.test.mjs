@@ -350,8 +350,15 @@ test('export for IT carries no pay or identity numbers', async () => {
 })
 
 test('parallel password guesses still lock the account', async () => {
-  const c = client()
-  const tries = Array.from({ length: 20 }, (_, i) =>
-    c('POST', '/login', { email: 'exec@arcane.test', password: i === 10 ? PASSWORD : 'wrong' }))
-  assert.ok((await Promise.all(tries)).every((r) => r.status === 401))
+  // Workers do not handle requests in the order sent, so the right password is only tried
+  // once enough wrong ones have been answered, while the rest are still in flight.
+  let answered = 0
+  let enough
+  const six = new Promise((resolve) => { enough = resolve })
+  const wrong = Array.from({ length: 20 }, () =>
+    client()('POST', '/login', { email: 'exec@arcane.test', password: 'wrong' })
+      .then((r) => { if (++answered === 6) enough(); return r.status }))
+  await six
+  assert.equal(await status(client()('POST', '/login', { email: 'exec@arcane.test', password: PASSWORD })), 401)
+  assert.ok((await Promise.all(wrong)).every((s) => s === 401))
 })

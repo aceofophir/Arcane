@@ -5,7 +5,8 @@ import {
   checkPassword, hashPassword, strongEnough, createSession, endSession, dropSessions, newSecret,
   matchTotp, audit, settings, confirmPassword, countFailure,
 } from "../auth"
-import { fail, exclusively } from "../util"
+import { fail } from "../util"
+import { exclusively } from "../lock"
 import { menuFor } from "../menu"
 
 const decoy = hashPassword("a password nobody has")

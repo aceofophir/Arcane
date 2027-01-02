@@ -70,21 +70,3 @@ export function csv(headers, records) {
 }
 
 export function money(cents) { return (cents / 100).toFixed(2) }
-
-// Runs the jobs that share a key one at a time, so "check, then write" cannot be raced.
-// This relies on there being a single API process.
-const queues = new Map()
-
-export async function exclusively(key, work) {
-  const before = queues.get(key)
-  let release = null
-  const mine = new Promise((resolve) => { release = resolve })
-  queues.set(key, mine)
-  if (before != null) { await before }
-  try {
-    return await work()
-  } finally {
-    release()
-    if (queues.get(key) == mine) { queues.remove(key) }
-  }
-}

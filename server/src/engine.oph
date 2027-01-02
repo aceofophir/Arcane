@@ -6,7 +6,8 @@
 import crypto from "crypto"
 import { rows, one, run, insert, update, marks } from "./db"
 import { reportIds, audit, notify } from "./auth"
-import { fail, text, intId, isDate, isTime, stamp, exclusively } from "./util"
+import { fail, text, intId, isDate, isTime, stamp } from "./util"
+import { exclusively } from "./lock"
 
 export const lookups = {
   employees: "SELECT id, CONCAT(first_name, ' ', last_name) AS label FROM employees WHERE status <> 'terminated' ORDER BY label",

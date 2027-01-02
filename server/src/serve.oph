@@ -1,0 +1,35 @@
+// Starts the HTTP server: one primary process that watches over several workers.
+import cluster from "cluster"
+import http from "http"
+import { config } from "./config"
+
+const url = `http://${config.host}:${config.port}`
+
+function supervise(count) {
+  // Workers share the port, so a second Arcane would quietly take a share of the requests.
+  // Binding it once on our own fails if anything is already there.
+  const probe = http.createServer((req) => null)
+  probe.listen(config.port, config.host)
+  probe.close()
+
+  // replace a worker that dies, but give up if they keep dying
+  let recent = []
+  cluster.on("exit", (worker, code, signal) => {
+    console.error(`worker ${worker.id} stopped (${signal ?? code})`)
+    recent = [...recent.filter((at) => Date.now() - at < 60_000), Date.now()]
+    if (recent.length > count + 3) {
+      console.error("workers keep stopping; shutting down")
+      process.exit(1)
+    }
+    setTimeout(() => cluster.fork(), 1000)
+  })
+  console.log(`Arcane API starting ${count} workers on ${url}`)
+  for (let i = 0; i < count; i++) { cluster.fork() }
+}
+
+export function serve(app) {
+  const count = config.workers ?? Math.min(cluster.availableParallelism(), 8)
+  if (cluster.isPrimary && count > 1) { return supervise(count) }
+  const who = cluster.isWorker ? ` worker ${cluster.worker.id}` : ""
+  app.listen(config.port, config.host, (port) => console.log(`Arcane API${who} on ${url}`))
+}
